@@ -1,0 +1,31 @@
+{
+  "specVersion": "1.0",
+  "host": {
+    "displayName": "Starbomb Guild",
+    "documentationUrl": "https://starbomb-guild.rolplay.workers.dev/llms.txt",
+    "logoUrl": "https://starbomb-guild.rolplay.workers.dev/logo.webp"
+  },
+  "entries": [
+    {
+      "identifier": "urn:air:starbomb-guild.rolplay.workers.dev:guild-guide:skill",
+      "displayName": "Starbomb Guild Guide & Directory",
+      "type": "text/markdown; profile=\"urn:air:agent-skills\"",
+      "url": "https://starbomb-guild.rolplay.workers.dev/llms.txt",
+      "representativeQueries": [
+        "Ver miembros, clases, roles y profesiones de la hermandad Starbomb en WoW Forever",
+        "Consultar la armería, equipo y árboles de talentos de un personaje de Starbomb",
+        "Explorar guías de profesiones 1-300, logros, biblioteca y crónicas de Starbomb Guild"
+      ]
+    },
+    {
+      "identifier": "urn:air:starbomb-guild.rolplay.workers.dev:guild-directory:agent-card",
+      "displayName": "Starbomb Guild Public Directory Card",
+      "type": "application/agent-card+json",
+      "url": "https://starbomb-guild.rolplay.workers.dev/.well-known/agent-card.json",
+      "representativeQueries": [
+        "Listar personajes activos del roster oficial de Starbomb EU-RP",
+        "Consultar logros de hermandad, grimorios publicados y pack de addons de Starbomb"
+      ]
+    }
+  ]
+}

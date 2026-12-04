@@ -1,0 +1,45 @@
+{
+  "name": "Starbomb Guild Directory",
+  "description": "Portal oficial de la hermandad de rol Starbomb (World of Warcraft: Forever EU-RP Alianza). Ofrece consulta pública de miembros, fichas de armería, talentos, profesiones 1-300, logros, crónicas, biblioteca de grimorios y addons.",
+  "url": "https://starbomb-guild.rolplay.workers.dev/",
+  "version": "1.0.0",
+  "documentationUrl": "https://starbomb-guild.rolplay.workers.dev/llms.txt",
+  "provider": {
+    "organization": "Starbomb Guild",
+    "url": "https://starbomb-guild.rolplay.workers.dev/"
+  },
+  "capabilities": {
+    "streaming": false,
+    "pushNotifications": false
+  },
+  "defaultInputModes": ["text/plain", "application/json"],
+  "defaultOutputModes": ["application/json", "text/markdown"],
+  "skills": [
+    {
+      "id": "list_guild_members",
+      "name": "Listar Miembros y Personajes",
+      "description": "Consulta el roster de Starbomb Guild con niveles, clases, roles (Tanque/Sanador/DPS), profesiones y equipo destacado.",
+      "examples": [
+        "¿Qué sanadores y tanques hay en Starbomb?",
+        "Listar los personajes con Alquimia o Cocina en la hermandad"
+      ]
+    },
+    {
+      "id": "get_character_sheet",
+      "name": "Consultar Ficha y Talentos de Personaje",
+      "description": "Obtiene la ficha de armería, estadísticas, árboles de talentos 4x7 y profesiones de un personaje específico de Starbomb.",
+      "examples": [
+        "Ver el equipo y los talentos de Comandante Luzestelar",
+        "Consultar las profesiones de Yolucho Portuano"
+      ]
+    },
+    {
+      "id": "get_guild_achievements",
+      "name": "Consultar Salón de Logros",
+      "description": "Consulta el ranking de puntos de logro por cuenta y las Proezas de Fuerza desbloqueadas por los miembros de Starbomb.",
+      "examples": [
+        "¿Quién lidera el Salón de Logros de Starbomb?"
+      ]
+    }
+  ]
+}

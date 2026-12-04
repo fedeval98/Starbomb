@@ -1,0 +1,2994 @@
+import {
+  buildOAuthStateCookie,
+  clearOAuthStateCookie,
+  clearSessionCookie,
+  createSession,
+  destroySession,
+  generateSessionToken,
+  getAuthUser,
+  hashPassword,
+  readOAuthStateCookie,
+  verifyPassword,
+} from './auth.js'
+import { ensureDatabaseReady } from './db.js'
+import { isDiscordConfigured, syncDiscordChannelReadOnly } from './discord.js'
+import { backfillTrackedCharactersFromLogs, normalizeCharacterKey } from './tracker.js'
+import {
+  fetchBlizzardCharacterLiveDetail,
+  inferCharacterRole,
+  isBlizzardConfigured,
+  parseBulkPriceText,
+  parseCopperValue,
+  resolveMissingItemIcons,
+  syncBlizzardAhPrices,
+  syncBlizzardGuildRoster,
+} from './blizzard.js'
+import {
+  buildGoogleAuthUrl,
+  exchangeGoogleCode,
+  isConfiguredAdminEmail,
+  isGoogleConfigured,
+} from './google.js'
+import { REAGENTS } from '../src/lib/professions/recipes.js'
+import { ACHIEVEMENTS_BY_ID } from '../src/lib/achievements.js'
+import {
+  buildCharacterPreviewAchievements,
+  loadAchievementTotalsByUser,
+  syncAndLoadGuildAchievements,
+} from './achievements.js'
+
+const VALID_SKINS = new Set(['pergamino', 'arcano', 'starbomb', 'sombrio', 'bosque', 'polar'])
+const VALID_BOOK_FORMATS = new Set(['directo', 'diario'])
+const VALID_PRIORITIES = new Set(['esencial', 'recomendado', 'opcional'])
+const VALID_ROLES = new Set(['pending', 'member', 'admin'])
+const ALLIANCE_RACE_CLASSES = {
+  Humano: ['Guerrero', 'Paladín', 'Cazador', 'Pícaro', 'Sacerdote', 'Mago', 'Brujo'],
+  Enano: ['Guerrero', 'Paladín', 'Cazador', 'Pícaro', 'Sacerdote', 'Chamán'],
+  'Elfo de la Noche': ['Guerrero', 'Cazador', 'Pícaro', 'Sacerdote', 'Druida'],
+  Gnomo: ['Guerrero', 'Pícaro', 'Sacerdote', 'Mago', 'Brujo'],
+  'Skyborne (Cielonato)': ['Guerrero', 'Cazador', 'Pícaro', 'Druida', 'Mago'],
+}
+const ALLOWED_IMAGE_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif'])
+const MAX_UPLOAD_BYTES = 5 * 1024 * 1024 // 5 MB
+const AH_SYNC_INTERVAL_MS = 30 * 60 * 1000 // Refresco de Subasta EU-RP cada 30 minutos
+
+function validateAllianceRaceClass(race, className) {
+  const allowedClasses = ALLIANCE_RACE_CLASSES[race]
+  if (!allowedClasses) return { valid: false, error: 'Seleccioná una raza válida de la Alianza de WoW Forever.' }
+  if (!allowedClasses.includes(className)) {
+    return {
+      valid: false,
+      error: `La raza ${race} no puede ser ${className} en WoW Forever.`,
+    }
+  }
+  return { valid: true }
+}
+
+function canWriteBooks(user) {
+  return Boolean(user && (user.role === 'member' || user.role === 'admin'))
+}
+
+function json(data, status = 200, extraHeaders = {}) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      'Content-Type': 'application/json; charset=utf-8',
+      ...extraHeaders,
+    },
+  })
+}
+
+function computeWeakEtag(str) {
+  // FNV-1a 64-bit split en dos 32-bit hashes: instantáneo (<0.1ms) y suficiente para ETag de respuestas JSON
+  let h1 = 0x811c9dc5
+  let h2 = 0x01000193
+  for (let i = 0; i < str.length; i++) {
+    const c = str.charCodeAt(i)
+    h1 = Math.imul(h1 ^ c, 0x01000193)
+    h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b)
+  }
+  return `W/"${(h1 >>> 0).toString(16)}-${(h2 >>> 0).toString(16)}-${str.length}"`
+}
+
+function jsonCached(request, data, { maxAge = 60, swr = 300, isPrivate = false } = {}) {
+  const payload = JSON.stringify(data)
+  const etag = computeWeakEtag(payload)
+  const cacheControl = `${isPrivate ? 'private' : 'public'}, max-age=${maxAge}, stale-while-revalidate=${swr}`
+
+  const ifNoneMatch = request.headers.get('If-None-Match')
+  if (ifNoneMatch && ifNoneMatch.trim() === etag) {
+    return new Response(null, {
+      status: 304,
+      headers: {
+        ETag: etag,
+        'Cache-Control': cacheControl,
+      },
+    })
+  }
+
+  return new Response(payload, {
+    status: 200,
+    headers: {
+      'Content-Type': 'application/json; charset=utf-8',
+      ETag: etag,
+      'Cache-Control': cacheControl,
+    },
+  })
+}
+
+async function readJson(request) {
+  try {
+    return await request.json()
+  } catch {
+    return null
+  }
+}
+
+function getMaxCharacters(env) {
+  const parsed = Number.parseInt(env.MAX_CHARACTERS_PER_ACCOUNT || '10', 10)
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 10
+}
+
+function sanitizeUrl(url) {
+  if (!url || typeof url !== 'string') return ''
+  const trimmed = url.trim()
+  if (trimmed.startsWith('/')) return trimmed
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') return trimmed
+  } catch {
+    return ''
+  }
+  return ''
+}
+
+function isValidCurseForgeUrl(url) {
+  if (!url || typeof url !== 'string') return false
+  try {
+    const parsed = new URL(url.trim())
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:'
+  } catch {
+    return false
+  }
+}
+
+async function fetchCurseForgeIcon(curseforgeUrl) {
+  try {
+    const parsed = new URL(curseforgeUrl.trim())
+    const match = parsed.pathname.match(/^\/wow\/addons\/([^/?#]+)/i)
+    if (!match) return ''
+    const slug = match[1].toLowerCase()
+    const res = await fetch(`https://api.cfwidget.com/wow/addons/${encodeURIComponent(slug)}`, {
+      headers: { 'User-Agent': 'StarbombGuild/1.0' },
+      signal: AbortSignal.timeout(3500),
+    })
+    if (!res.ok) return ''
+    const data = await res.json().catch(() => null)
+    return sanitizeUrl(data?.thumbnail || '')
+  } catch {
+    return ''
+  }
+}
+
+const BLIZZARD_RENDER_PREFIX = 'https://render.worldofwarcraft.com/forever-eu/'
+const SAFE_WOW_IMG_PATH_RE = /^(?:character|icons)\/[a-z0-9/._-]+\.(?:jpg|jpeg|png|webp)$/i
+
+function proxyBlizzardImageUrl(url) {
+  const s = String(url || '').trim()
+  if (!s.startsWith(BLIZZARD_RENDER_PREFIX)) return s
+  const rel = s.slice(BLIZZARD_RENDER_PREFIX.length)
+  if (!rel || rel.includes('..') || !SAFE_WOW_IMG_PATH_RE.test(rel)) return s
+  return `/api/wow-img/${rel}`
+}
+
+const EQUIP_QUALITY_ORDER = {
+  LEGENDARY: 5,
+  EPIC: 4,
+  RARE: 3,
+  UNCOMMON: 2,
+  COMMON: 1,
+  POOR: 0,
+}
+
+function summarizeEquipment(equipObj, iconMap = null) {
+  const items = Object.entries(equipObj || {})
+    .map(([slot, it]) => ({ slot, ...it }))
+    .filter((it) => it && it.id && it.name)
+  const counts = { legendary: 0, epic: 0, rare: 0, uncommon: 0, common: 0 }
+  for (const it of items) {
+    const q = String(it.quality || 'COMMON').toUpperCase()
+    if (q === 'LEGENDARY') counts.legendary += 1
+    else if (q === 'EPIC') counts.epic += 1
+    else if (q === 'RARE') counts.rare += 1
+    else if (q === 'UNCOMMON') counts.uncommon += 1
+    else counts.common += 1
+  }
+  const notable = [...items]
+    .sort((a, b) => (EQUIP_QUALITY_ORDER[b.quality] ?? 1) - (EQUIP_QUALITY_ORDER[a.quality] ?? 1))
+    .slice(0, 3)
+    .map((it) => ({
+      id: it.id,
+      name: it.name,
+      quality: it.quality || 'COMMON',
+      slotName: it.slotName || it.slot,
+      icon: proxyBlizzardImageUrl(iconMap?.get(Number(it.id)) || it.icon || ''),
+    }))
+  return {
+    total: items.length,
+    ...counts,
+    notable,
+  }
+}
+
+function compactEquipmentForCards(equipObj, iconMap = null) {
+  const out = {}
+  for (const [slot, it] of Object.entries(equipObj || {})) {
+    if (!it || !it.id || !it.name) continue
+    out[slot] = {
+      id: it.id,
+      name: it.name,
+      quality: it.quality || 'COMMON',
+      slotName: it.slotName || slot,
+      icon: proxyBlizzardImageUrl(iconMap?.get(Number(it.id)) || it.icon || ''),
+    }
+  }
+  return out
+}
+
+function attachEquipmentIcons(equipObj, iconMap) {
+  const out = {}
+  for (const [slot, it] of Object.entries(equipObj || {})) {
+    if (!it || !it.id) continue
+    out[slot] = {
+      ...it,
+      icon: proxyBlizzardImageUrl(iconMap?.get(Number(it.id)) || it.icon || ''),
+    }
+  }
+  return out
+}
+
+async function loadItemIconsMap(db) {
+  const map = new Map()
+  try {
+    const { results } = await db.prepare('SELECT item_id, icon_url FROM item_icons').all()
+    for (const row of results || []) {
+      if (row.icon_url) map.set(Number(row.item_id), proxyBlizzardImageUrl(row.icon_url))
+    }
+  } catch {
+    // Tabla aún no creada
+  }
+  return map
+}
+
+function parseTrackedProfileRow(row, iconMap = null) {
+  let profObj
+  let recentEvents
+  let equipObj
+  let statsObj
+  let talentsObj
+  try {
+    profObj = JSON.parse(row.professions_json || '{}') || {}
+  } catch {
+    profObj = {}
+  }
+  try {
+    recentEvents = JSON.parse(row.recent_events_json || '[]') || []
+  } catch {
+    recentEvents = []
+  }
+  try {
+    equipObj = JSON.parse(row.equipment_json || '{}') || {}
+  } catch {
+    equipObj = {}
+  }
+  try {
+    statsObj = JSON.parse(row.stats_json || '{}') || {}
+  } catch {
+    statsObj = {}
+  }
+  try {
+    talentsObj = JSON.parse(row.talents_json || '{}') || {}
+  } catch {
+    talentsObj = {}
+  }
+  const hasStats = statsObj && Number(statsObj.health || 0) > 0
+  const hasTalents = Array.isArray(talentsObj?.groups) && talentsObj.groups.length > 0
+  const inferredRole =
+    row.role ||
+    talentsObj?.role ||
+    inferCharacterRole(row.class_name || '', talentsObj?.groups?.[0]?.trees || [])
+  const professions = Object.values(profObj).sort((a, b) => (b.skill || 0) - (a.skill || 0))
+  return {
+    name_key: row.name_key,
+    display_name: row.display_name,
+    level: Number(row.level || 0),
+    avatar_url: proxyBlizzardImageUrl(row.avatar_url || ''),
+    race: row.race || '',
+    class_name: row.class_name || '',
+    role: inferredRole,
+    spec_name: talentsObj?.primarySpec || '',
+    points_split: talentsObj?.pointsSplit || '',
+    guild_rank: Number.isFinite(Number(row.guild_rank)) ? Number(row.guild_rank) : 99,
+    blizzard_slug: row.blizzard_slug || '',
+    owner_user_id: row.owner_user_id || '',
+    professions,
+    equipment: iconMap ? attachEquipmentIcons(equipObj, iconMap) : equipObj,
+    equipment_compact: compactEquipmentForCards(equipObj, iconMap),
+    equipment_summary: summarizeEquipment(equipObj, iconMap),
+    stats: hasStats ? statsObj : null,
+    talents: hasTalents ? talentsObj : null,
+    recent_events: recentEvents,
+    events_count: Number(row.events_count || 0),
+    last_seen_at: row.last_seen_at,
+  }
+}
+
+async function loadTrackedMap(db) {
+  const map = new Map()
+  try {
+    const { results } = await db.prepare('SELECT * FROM tracked_characters').all()
+    for (const row of results || []) {
+      map.set(row.name_key, parseTrackedProfileRow(row))
+    }
+  } catch {
+    // Tabla aún no creada
+  }
+  return map
+}
+
+async function handleApi(request, env, ctx) {
+  await ensureDatabaseReady(env.DB)
+
+  const url = new URL(request.url)
+  const path = url.pathname
+  const method = request.method.toUpperCase()
+  const maxCharacters = getMaxCharacters(env)
+
+  // ---------- HEALTH ----------
+  if (path === '/api/health' && method === 'GET') {
+    return json({
+      ok: true,
+      guild: 'Starbomb Guild',
+      maxCharacters,
+      discordConfigured: isDiscordConfigured(env),
+      googleConfigured: isGoogleConfigured(env),
+      blizzardConfigured: isBlizzardConfigured(env),
+      blizzardRuleset: `${(env.BLIZZARD_REGION || 'eu').toUpperCase()}-${(env.BLIZZARD_RULESET || 'rp').toUpperCase()}`,
+      channelName: env.DISCORD_CHANNEL_NAME || '#cronicas-rol',
+    })
+  }
+
+  // ---------- PROXY CACHEADO HTTP/3 PARA IMÁGENES DE BLIZZARD RENDER (AVATARES E ÍCONOS) ----------
+  if (path.startsWith('/api/wow-img/') && method === 'GET') {
+    const rel = path.slice('/api/wow-img/'.length)
+    if (!rel || rel.includes('..') || !SAFE_WOW_IMG_PATH_RE.test(rel)) {
+      return json({ error: 'Ruta de imagen inválida' }, 400)
+    }
+    const cache = typeof caches !== 'undefined' ? caches.default : null
+    const cacheKey = new Request(url.toString(), { method: 'GET' })
+    if (cache) {
+      const cached = await cache.match(cacheKey)
+      if (cached) return cached
+    }
+    const upstream = await fetch(`${BLIZZARD_RENDER_PREFIX}${rel}`, {
+      headers: { 'User-Agent': 'StarbombGuild/1.0' },
+      signal: AbortSignal.timeout(8000),
+    })
+    if (!upstream.ok) {
+      return new Response(null, { status: upstream.status })
+    }
+    const isIcon = rel.startsWith('icons/')
+    const headers = new Headers()
+    headers.set('Content-Type', upstream.headers.get('Content-Type') || 'image/jpeg')
+    headers.set(
+      'Cache-Control',
+      isIcon
+        ? 'public, max-age=31536000, immutable'
+        : 'public, max-age=604800, stale-while-revalidate=86400',
+    )
+    headers.set('X-Content-Type-Options', 'nosniff')
+    const response = new Response(upstream.body, { status: 200, headers })
+    if (cache) ctx.waitUntil(cache.put(cacheKey, response.clone()).catch(() => {}))
+    return response
+  }
+
+  // ---------- MEDIA (Cloudflare R2) ----------
+  if (path.startsWith('/api/media/') && method === 'GET') {
+    const key = decodeURIComponent(path.slice('/api/media/'.length))
+    if (!key || key.includes('..')) return json({ error: 'Ruta de imagen inválida' }, 400)
+    const object = await env.MEDIA.get(key)
+    if (!object) return json({ error: 'Imagen no encontrada' }, 404)
+    const headers = new Headers()
+    object.writeHttpMetadata(headers)
+    headers.set('etag', object.httpEtag)
+    headers.set('Cache-Control', 'public, max-age=31536000, immutable')
+    return new Response(object.body, { headers })
+  }
+
+  if (path === '/api/media/upload' && method === 'POST') {
+    const user = await getAuthUser(request, env.DB)
+    if (!user) return json({ error: 'Iniciá sesión para subir imágenes.' }, 401)
+
+    const formData = await request.formData().catch(() => null)
+    if (!formData) return json({ error: 'Formulario inválido.' }, 400)
+
+    const file = formData.get('file')
+    const scope = String(formData.get('scope') || 'book')
+
+    if (scope === 'gallery' && user.role !== 'admin') {
+      return json({ error: 'Solo los administradores pueden subir fotos a la Galería oficial.' }, 403)
+    }
+    if (scope !== 'gallery' && !canWriteBooks(user)) {
+      return json(
+        { error: 'Solo los miembros habilitados de Starbomb pueden subir imágenes a sus libros.' },
+        403,
+      )
+    }
+    if (!file || typeof file === 'string') {
+      return json({ error: 'Seleccioná una imagen para subir.' }, 400)
+    }
+    if (!ALLOWED_IMAGE_TYPES.has(file.type)) {
+      return json({ error: 'Formato no permitido. Usá JPG, PNG, WebP o GIF.' }, 400)
+    }
+    if (file.size > MAX_UPLOAD_BYTES) {
+      return json({ error: 'La imagen supera el límite de 5 MB.' }, 400)
+    }
+
+    const ext = file.type.split('/')[1]?.replace('jpeg', 'jpg') || 'bin'
+    const safeScope = ['book', 'gallery', 'avatar'].includes(scope) ? scope : 'book'
+    const key = `${safeScope}/${user.id}/${crypto.randomUUID()}.${ext}`
+
+    await env.MEDIA.put(key, file.stream(), {
+      httpMetadata: { contentType: file.type },
+      customMetadata: { uploadedBy: user.id, scope: safeScope },
+    })
+
+    return json({ url: `/api/media/${key}`, key }, 201)
+  }
+
+  // ---------- AUTH (Google OAuth + Perfil de Personaje + Respaldo Oficial) ----------
+  if (path === '/api/auth/me' && method === 'GET') {
+    const user = await getAuthUser(request, env.DB)
+    const googleConfigured = isGoogleConfigured(env)
+    if (!user) return json({ user: null, maxCharacters, googleConfigured })
+    const countRow = await env.DB.prepare('SELECT COUNT(*) as total FROM characters WHERE user_id = ?')
+      .bind(user.id)
+      .first()
+    return json({
+      user,
+      characterCount: Number(countRow?.total || 0),
+      maxCharacters,
+      googleConfigured,
+    })
+  }
+
+  if (path === '/api/auth/google' && method === 'GET') {
+    if (!isGoogleConfigured(env)) {
+      return Response.redirect(new URL('/acceso?error=google_not_configured', url.origin), 302)
+    }
+    const state = generateSessionToken()
+    const authUrl = buildGoogleAuthUrl(request, env, state)
+    return new Response(null, {
+      status: 302,
+      headers: {
+        Location: authUrl,
+        'Set-Cookie': buildOAuthStateCookie(state, request),
+      },
+    })
+  }
+
+  if (path === '/api/auth/google/callback' && method === 'GET') {
+    const errorParam = url.searchParams.get('error')
+    const code = url.searchParams.get('code') || ''
+    const state = url.searchParams.get('state') || ''
+    const expectedState = readOAuthStateCookie(request)
+
+    if (errorParam || !code || !state || !expectedState || state !== expectedState) {
+      const headers = new Headers({
+        Location: `${url.origin}/acceso?error=google_cancelled`,
+      })
+      headers.append('Set-Cookie', clearOAuthStateCookie(request))
+      return new Response(null, { status: 302, headers })
+    }
+
+    try {
+      const profile = await exchangeGoogleCode(request, env, code)
+
+      let user = await env.DB.prepare(
+        'SELECT id, username, main_character_name, avatar_url, role FROM users WHERE google_sub = ? OR lower(email) = ?',
+      )
+        .bind(profile.sub, profile.email)
+        .first()
+
+      const shouldBeAdmin = isConfiguredAdminEmail(profile.email, env)
+
+      if (!user) {
+        const userId = `usr-${crypto.randomUUID()}`
+        const uniqueUsername = `miembro-${userId.slice(-6)}`
+        const randomHash = await hashPassword(generateSessionToken())
+        const initialRole = shouldBeAdmin ? 'admin' : 'pending'
+
+        await env.DB.prepare(
+          `INSERT INTO users (id, username, email, password_hash, role, google_sub, main_character_name, avatar_url)
+           VALUES (?, ?, ?, ?, ?, ?, '', '')`,
+        )
+          .bind(userId, uniqueUsername, profile.email, randomHash, initialRole, profile.sub)
+          .run()
+
+        user = {
+          id: userId,
+          username: uniqueUsername,
+          main_character_name: '',
+          avatar_url: '',
+          role: initialRole,
+        }
+      } else {
+        const nextRole = shouldBeAdmin ? 'admin' : user.role
+        await env.DB.prepare(`UPDATE users SET google_sub = ?, role = ? WHERE id = ?`)
+          .bind(profile.sub, nextRole, user.id)
+          .run()
+        user = { ...user, role: nextRole }
+      }
+
+      const sessionCookie = await createSession(env.DB, user.id, request)
+      const headers = new Headers({ Location: `${url.origin}/mi-cuenta` })
+      headers.append('Set-Cookie', sessionCookie)
+      headers.append('Set-Cookie', clearOAuthStateCookie(request))
+      return new Response(null, { status: 302, headers })
+    } catch (err) {
+      console.error(JSON.stringify({ event: 'google_oauth_error', error: String(err) }))
+      const headers = new Headers({
+        Location: `${url.origin}/acceso?error=google_failed`,
+      })
+      headers.append('Set-Cookie', clearOAuthStateCookie(request))
+      return new Response(null, { status: 302, headers })
+    }
+  }
+
+  if (path === '/api/auth/profile' && method === 'PATCH') {
+    const user = await getAuthUser(request, env.DB)
+    if (!user) return json({ error: 'Iniciá sesión primero.' }, 401)
+    const body = await readJson(request)
+    const charName = String(body?.main_character_name || '').trim()
+    if (charName.length < 2 || charName.length > 40) {
+      return json(
+        { error: 'Ingresá el nombre de tu personaje (entre 2 y 40 caracteres).' },
+        400,
+      )
+    }
+    await env.DB.prepare('UPDATE users SET main_character_name = ? WHERE id = ?')
+      .bind(charName, user.id)
+      .run()
+
+    return json({
+      user: { ...user, main_character_name: charName },
+    })
+  }
+
+  if (path === '/api/auth/login' && method === 'POST') {
+    const body = await readJson(request)
+    if (!body) return json({ error: 'Datos inválidos.' }, 400)
+
+    const identifier = String(body.identifier || body.email || '')
+      .trim()
+      .toLowerCase()
+    const password = String(body.password || '')
+
+    if (!identifier || !password) {
+      return json({ error: 'Completá usuario y contraseña.' }, 400)
+    }
+
+    const user = await env.DB.prepare(
+      'SELECT id, username, main_character_name, avatar_url, password_hash, role FROM users WHERE lower(email) = ? OR lower(username) = ?',
+    )
+      .bind(identifier, identifier)
+      .first()
+
+    if (!user || !(await verifyPassword(password, user.password_hash))) {
+      return json({ error: 'Credenciales incorrectas.' }, 401)
+    }
+
+    const cookie = await createSession(env.DB, user.id, request)
+    const countRow = await env.DB.prepare('SELECT COUNT(*) as total FROM characters WHERE user_id = ?')
+      .bind(user.id)
+      .first()
+
+    return json(
+      {
+        user: {
+          id: user.id,
+          username: user.username,
+          main_character_name: user.main_character_name || '',
+          avatar_url: user.avatar_url || '',
+          role: user.role,
+        },
+        characterCount: Number(countRow?.total || 0),
+        maxCharacters,
+      },
+      200,
+      { 'Set-Cookie': cookie },
+    )
+  }
+
+  if (path === '/api/auth/logout' && method === 'POST') {
+    await destroySession(request, env.DB)
+    return json({ ok: true }, 200, { 'Set-Cookie': clearSessionCookie(request) })
+  }
+
+  // ---------- BOOKS & CHARACTERS ----------
+  if (path === '/api/books' && method === 'GET') {
+    const user = await getAuthUser(request, env.DB)
+    const mine = url.searchParams.get('mine') === '1'
+    const q = (url.searchParams.get('q') || '').trim().toLowerCase()
+    const skin = (url.searchParams.get('skin') || '').trim().toLowerCase()
+    const className = (url.searchParams.get('class') || '').trim().toLowerCase()
+
+    if (mine && !user) return json({ error: 'Iniciá sesión para ver tus personajes.' }, 401)
+
+    const { results } = await env.DB.prepare(
+      `SELECT c.*,
+         COALESCE(NULLIF(u.main_character_name, ''), c.name) as owner_username,
+         (SELECT COUNT(*) FROM book_chapters ch WHERE ch.character_id = c.id AND (ch.published = 1 OR c.user_id = ?)) as chapter_count
+       FROM characters c
+       LEFT JOIN users u ON u.id = c.user_id
+       ORDER BY c.updated_at DESC`,
+    )
+      .bind(user?.id || '')
+      .all()
+
+    const trackedMap = await loadTrackedMap(env.DB)
+    let filtered = (results || []).map((c) => ({
+      ...c,
+      tracker: trackedMap.get(normalizeCharacterKey(c.name)) || null,
+    }))
+    if (mine && user) {
+      filtered = filtered.filter((c) => c.user_id === user.id)
+    }
+    if (skin && VALID_SKINS.has(skin)) {
+      filtered = filtered.filter((c) => c.book_skin === skin)
+    }
+    if (className) {
+      filtered = filtered.filter((c) => c.class_name.toLowerCase() === className)
+    }
+    if (q) {
+      filtered = filtered.filter(
+        (c) =>
+          c.name.toLowerCase().includes(q) ||
+          c.book_title.toLowerCase().includes(q) ||
+          c.owner_username.toLowerCase().includes(q) ||
+          c.summary.toLowerCase().includes(q),
+      )
+    }
+
+    if (mine) {
+      return json({ books: filtered, maxCharacters }, 200, { 'Cache-Control': 'no-store' })
+    }
+    return jsonCached(request, { books: filtered, maxCharacters }, {
+      maxAge: 60,
+      swr: 300,
+      isPrivate: true,
+    })
+  }
+
+  const bookDetailMatch = path.match(/^\/api\/books\/([^/]+)$/)
+  if (bookDetailMatch && method === 'GET') {
+    const charId = decodeURIComponent(bookDetailMatch[1])
+    const user = await getAuthUser(request, env.DB)
+
+    const character = await env.DB.prepare(
+      `SELECT c.*, COALESCE(NULLIF(u.main_character_name, ''), c.name) as owner_username
+       FROM characters c
+       LEFT JOIN users u ON u.id = c.user_id
+       WHERE c.id = ?`,
+    )
+      .bind(charId)
+      .first()
+
+    if (!character) return json({ error: 'Libro no encontrado.' }, 404)
+
+    const canEdit = Boolean(
+      canWriteBooks(user) && (user.id === character.user_id || user.role === 'admin'),
+    )
+    const chapterQuery = canEdit
+      ? 'SELECT * FROM book_chapters WHERE character_id = ? ORDER BY chapter_order ASC, created_at ASC'
+      : 'SELECT * FROM book_chapters WHERE character_id = ? AND published = 1 ORDER BY chapter_order ASC, created_at ASC'
+
+    const { results: chapters } = await env.DB.prepare(chapterQuery).bind(charId).all()
+    const trackedMap = await loadTrackedMap(env.DB)
+    const enrichedChar = {
+      ...character,
+      tracker: trackedMap.get(normalizeCharacterKey(character.name)) || null,
+    }
+    return jsonCached(
+      request,
+      { character: enrichedChar, chapters: chapters || [], canEdit },
+      { maxAge: 60, swr: 300, isPrivate: true },
+    )
+  }
+
+  // ---------- DIRECTORIO LIGERO PARA @MENCIONES EN LIBROS Y GRIMORIOS ----------
+  if (path === '/api/mentions' && method === 'GET') {
+    const [booksRes, trackedRes] = await Promise.all([
+      env.DB.prepare(
+        `SELECT id, name, title, race, class_name, avatar_url, book_title
+         FROM characters
+         ORDER BY updated_at DESC`,
+      ).all(),
+      env.DB.prepare(
+        `SELECT name_key, display_name, level, race, class_name, role, avatar_url
+         FROM tracked_characters
+         ORDER BY level DESC, display_name ASC`,
+      )
+        .all()
+        .catch(() => ({ results: [] })),
+    ])
+
+    const byKey = new Map()
+
+    for (const b of booksRes.results || []) {
+      const key = normalizeCharacterKey(b.name)
+      if (!key) continue
+      byKey.set(key, {
+        name: b.name,
+        name_key: key,
+        book_id: b.id,
+        book_title: b.book_title || '',
+        title: b.title || '',
+        race: b.race || '',
+        class_name: b.class_name || '',
+        role: '',
+        level: 0,
+        avatar_url: proxyBlizzardImageUrl(b.avatar_url || ''),
+        to: `/libro/${encodeURIComponent(b.id)}`,
+      })
+    }
+
+    for (const t of trackedRes.results || []) {
+      const key = t.name_key || normalizeCharacterKey(t.display_name)
+      if (!key) continue
+      const existing = byKey.get(key)
+      if (existing) {
+        existing.level = Math.max(existing.level || 0, Number(t.level || 0))
+        existing.role = t.role || existing.role
+        if (!existing.race && t.race) existing.race = t.race
+        if (!existing.class_name && t.class_name) existing.class_name = t.class_name
+        if (t.avatar_url) existing.avatar_url = proxyBlizzardImageUrl(t.avatar_url)
+      } else {
+        byKey.set(key, {
+          name: t.display_name,
+          name_key: key,
+          book_id: '',
+          book_title: '',
+          title: '',
+          race: t.race || '',
+          class_name: t.class_name || '',
+          role: t.role || '',
+          level: Number(t.level || 0),
+          avatar_url: proxyBlizzardImageUrl(t.avatar_url || ''),
+          to: `/personaje/${encodeURIComponent(key)}`,
+        })
+      }
+    }
+
+    const directory = [...byKey.values()].sort(
+      (a, b) =>
+        Number(Boolean(b.book_id)) - Number(Boolean(a.book_id)) ||
+        Number(b.level || 0) - Number(a.level || 0) ||
+        a.name.localeCompare(b.name, 'es'),
+    )
+
+    return jsonCached(request, { directory }, { maxAge: 180, swr: 600 })
+  }
+
+  if (path === '/api/characters' && method === 'POST') {
+    const user = await getAuthUser(request, env.DB)
+    if (!user) return json({ error: 'Iniciá sesión para crear un personaje.' }, 401)
+    if (!canWriteBooks(user)) {
+      return json(
+        {
+          error:
+            'Tu cuenta aún no está habilitada como Miembro. Pedile a un oficial de Starbomb que te habilite en la base.',
+        },
+        403,
+      )
+    }
+
+    const body = await readJson(request)
+    if (!body) return json({ error: 'Datos inválidos.' }, 400)
+
+    let targetUserId = user.id
+    if (user.role === 'admin' && typeof body.user_id === 'string' && body.user_id.trim()) {
+      const requestedOwnerId = body.user_id.trim()
+      const targetUser = await env.DB.prepare('SELECT id FROM users WHERE id = ?')
+        .bind(requestedOwnerId)
+        .first()
+      if (!targetUser) {
+        return json({ error: 'La cuenta asignada no existe en Starbomb.' }, 404)
+      }
+      targetUserId = targetUser.id
+    }
+
+    const countRow = await env.DB.prepare('SELECT COUNT(*) as total FROM characters WHERE user_id = ?')
+      .bind(targetUserId)
+      .first()
+    const currentCount = Number(countRow?.total || 0)
+    if (currentCount >= maxCharacters) {
+      return json(
+        {
+          error:
+            targetUserId === user.id
+              ? `Alcanzaste el límite máximo de ${maxCharacters} personajes por cuenta (igual que en el reino).`
+              : `La cuenta asignada ya alcanzó el límite máximo de ${maxCharacters} libros.`,
+        },
+        409,
+      )
+    }
+
+    const name = String(body.name || '').trim()
+    const bookTitle = String(body.book_title || '').trim() || `Crónicas de ${name}`
+    const skin = VALID_SKINS.has(body.book_skin) ? body.book_skin : 'pergamino'
+    const bookFormat = VALID_BOOK_FORMATS.has(body.book_format) ? body.book_format : 'directo'
+    const race = String(body.race || 'Humano').trim()
+    const className = String(body.class_name || ALLIANCE_RACE_CLASSES[race]?.[0] || 'Guerrero').trim()
+
+    if (name.length < 2 || name.length > 40) {
+      return json({ error: 'El nombre del personaje debe tener entre 2 y 40 caracteres.' }, 400)
+    }
+
+    const comboCheck = validateAllianceRaceClass(race, className)
+    if (!comboCheck.valid) {
+      return json({ error: comboCheck.error }, 400)
+    }
+
+    const nameKey = normalizeCharacterKey(name)
+    const trackedRow = nameKey
+      ? await env.DB.prepare(
+          'SELECT name_key, avatar_url, owner_user_id FROM tracked_characters WHERE name_key = ?',
+        )
+          .bind(nameKey)
+          .first()
+          .catch(() => null)
+      : null
+
+    const resolvedAvatar = sanitizeUrl(body.avatar_url) || sanitizeUrl(trackedRow?.avatar_url)
+
+    const id = `char-${crypto.randomUUID()}`
+    const nowIso = new Date().toISOString()
+
+    await env.DB.prepare(
+      `INSERT INTO characters
+       (id, user_id, name, title, race, class_name, faction, avatar_url, book_title, book_subtitle, book_skin, book_format, summary, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'Alianza', ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+      .bind(
+        id,
+        targetUserId,
+        name,
+        String(body.title || '').trim().slice(0, 80),
+        race,
+        className,
+        resolvedAvatar,
+        bookTitle.slice(0, 90),
+        String(body.book_subtitle || '').trim().slice(0, 160),
+        skin,
+        bookFormat,
+        String(body.summary || '').trim().slice(0, 400),
+        nowIso,
+        nowIso,
+      )
+      .run()
+
+    // Si un Oficial crea y asigna un libro a un personaje del roster que todavía no tenía dueño, lo vincula automáticamente
+    if (user.role === 'admin' && trackedRow && !trackedRow.owner_user_id && targetUserId) {
+      await env.DB.prepare('UPDATE tracked_characters SET owner_user_id = ? WHERE name_key = ?')
+        .bind(targetUserId, trackedRow.name_key)
+        .run()
+        .catch(() => {})
+    }
+
+    // Crea un primer capítulo de bienvenida listo para editar
+    await env.DB.prepare(
+      `INSERT INTO book_chapters (id, character_id, chapter_order, title, content, published)
+       VALUES (?, ?, 1, ?, ?, 1)`,
+    )
+      .bind(
+        `chap-${crypto.randomUUID()}`,
+        id,
+        'Capítulo I — Prólogo',
+        `Aquí comienza la historia de ${name} en la hermandad Starbomb. Editá este capítulo o sumá nuevos capítulos con tus capturas de rol.`,
+      )
+      .run()
+
+    const created = await env.DB.prepare(
+      `SELECT c.*, COALESCE(NULLIF(u.main_character_name, ''), c.name) as owner_username
+       FROM characters c
+       LEFT JOIN users u ON u.id = c.user_id
+       WHERE c.id = ?`,
+    )
+      .bind(id)
+      .first()
+    return json(
+      {
+        character: created,
+        characterCount: currentCount + 1,
+        maxCharacters,
+        assignedToSelf: targetUserId === user.id,
+      },
+      201,
+    )
+  }
+
+  const charMatch = path.match(/^\/api\/characters\/([^/]+)$/)
+  if (charMatch && method === 'PATCH') {
+    const charId = decodeURIComponent(charMatch[1])
+    const user = await getAuthUser(request, env.DB)
+    if (!user) return json({ error: 'Iniciá sesión.' }, 401)
+
+    const existing = await env.DB.prepare('SELECT * FROM characters WHERE id = ?').bind(charId).first()
+    if (!existing) return json({ error: 'Personaje no encontrado.' }, 404)
+    if (!canWriteBooks(user) || (existing.user_id !== user.id && user.role !== 'admin')) {
+      return json({ error: 'No tenés permiso para editar este libro.' }, 403)
+    }
+
+    const body = await readJson(request)
+    if (!body) return json({ error: 'Datos inválidos.' }, 400)
+
+    let nextUserId = existing.user_id
+    if (user.role === 'admin' && body.user_id !== undefined) {
+      const requestedOwnerId = String(body.user_id || '').trim()
+      if (requestedOwnerId && requestedOwnerId !== existing.user_id) {
+        const targetUser = await env.DB.prepare('SELECT id FROM users WHERE id = ?')
+          .bind(requestedOwnerId)
+          .first()
+        if (!targetUser) {
+          return json({ error: 'La cuenta destino no existe en Starbomb.' }, 404)
+        }
+        const targetCountRow = await env.DB.prepare(
+          'SELECT COUNT(*) as total FROM characters WHERE user_id = ?',
+        )
+          .bind(requestedOwnerId)
+          .first()
+        if (Number(targetCountRow?.total || 0) >= maxCharacters) {
+          return json(
+            {
+              error: `La cuenta destino ya alcanzó el límite máximo de ${maxCharacters} libros.`,
+            },
+            409,
+          )
+        }
+        nextUserId = requestedOwnerId
+      }
+    }
+
+    const nextSkin =
+      body.book_skin !== undefined
+        ? VALID_SKINS.has(body.book_skin)
+          ? body.book_skin
+          : existing.book_skin
+        : existing.book_skin
+
+    const nextBookFormat =
+      body.book_format !== undefined
+        ? VALID_BOOK_FORMATS.has(body.book_format)
+          ? body.book_format
+          : existing.book_format || 'directo'
+        : existing.book_format || 'directo'
+
+    const nextRace = body.race !== undefined ? String(body.race).trim() : existing.race
+    const nextClass =
+      body.class_name !== undefined ? String(body.class_name).trim() : existing.class_name
+
+    if (body.race !== undefined || body.class_name !== undefined) {
+      const comboCheck = validateAllianceRaceClass(nextRace, nextClass)
+      if (!comboCheck.valid) {
+        return json({ error: comboCheck.error }, 400)
+      }
+    }
+
+    const nowIso = new Date().toISOString()
+    await env.DB.prepare(
+      `UPDATE characters
+       SET user_id = ?, name = ?, title = ?, race = ?, class_name = ?, faction = 'Alianza', avatar_url = ?,
+           book_title = ?, book_subtitle = ?, book_skin = ?, book_format = ?, summary = ?, updated_at = ?
+       WHERE id = ?`,
+    )
+      .bind(
+        nextUserId,
+        body.name !== undefined ? String(body.name).trim().slice(0, 40) || existing.name : existing.name,
+        body.title !== undefined ? String(body.title).trim().slice(0, 80) : existing.title,
+        nextRace,
+        nextClass,
+        body.avatar_url !== undefined ? sanitizeUrl(body.avatar_url) : existing.avatar_url,
+        body.book_title !== undefined
+          ? String(body.book_title).trim().slice(0, 90) || existing.book_title
+          : existing.book_title,
+        body.book_subtitle !== undefined ? String(body.book_subtitle).trim().slice(0, 160) : existing.book_subtitle,
+        nextSkin,
+        nextBookFormat,
+        body.summary !== undefined ? String(body.summary).trim().slice(0, 400) : existing.summary,
+        nowIso,
+        charId,
+      )
+      .run()
+
+    const updated = await env.DB.prepare(
+      `SELECT c.*, COALESCE(NULLIF(u.main_character_name, ''), c.name) as owner_username
+       FROM characters c
+       LEFT JOIN users u ON u.id = c.user_id
+       WHERE c.id = ?`,
+    )
+      .bind(charId)
+      .first()
+    return json({ character: updated })
+  }
+
+  if (charMatch && method === 'DELETE') {
+    const charId = decodeURIComponent(charMatch[1])
+    const user = await getAuthUser(request, env.DB)
+    if (!user) return json({ error: 'Iniciá sesión.' }, 401)
+
+    const existing = await env.DB.prepare('SELECT * FROM characters WHERE id = ?').bind(charId).first()
+    if (!existing) return json({ error: 'Personaje no encontrado.' }, 404)
+    if (!canWriteBooks(user) || (existing.user_id !== user.id && user.role !== 'admin')) {
+      return json({ error: 'No tenés permiso para eliminar este personaje.' }, 403)
+    }
+
+    await env.DB.prepare('DELETE FROM book_chapters WHERE character_id = ?').bind(charId).run()
+    await env.DB.prepare('DELETE FROM characters WHERE id = ?').bind(charId).run()
+    return json({ ok: true })
+  }
+
+  // ---------- BOOK CHAPTERS ----------
+  const addChapterMatch = path.match(/^\/api\/books\/([^/]+)\/chapters$/)
+  if (addChapterMatch && method === 'POST') {
+    const charId = decodeURIComponent(addChapterMatch[1])
+    const user = await getAuthUser(request, env.DB)
+    if (!user) return json({ error: 'Iniciá sesión.' }, 401)
+
+    const character = await env.DB.prepare('SELECT * FROM characters WHERE id = ?').bind(charId).first()
+    if (!character) return json({ error: 'Libro no encontrado.' }, 404)
+    if (!canWriteBooks(user) || (character.user_id !== user.id && user.role !== 'admin')) {
+      return json({ error: 'Solo los miembros dueños del libro pueden agregar capítulos.' }, 403)
+    }
+
+    const body = await readJson(request)
+    if (!body) return json({ error: 'Datos inválidos.' }, 400)
+
+    const title = String(body.title || '').trim()
+    const subtitle = String(body.subtitle || '').trim().slice(0, 140)
+    if (title.length < 2) return json({ error: 'El capítulo necesita un título.' }, 400)
+
+    const maxOrderRow = await env.DB.prepare(
+      'SELECT COALESCE(MAX(chapter_order), 0) as max_ord FROM book_chapters WHERE character_id = ?',
+    )
+      .bind(charId)
+      .first()
+    const nextOrder = Number(maxOrderRow?.max_ord || 0) + 1
+    const chapId = `chap-${crypto.randomUUID()}`
+    const nowIso = new Date().toISOString()
+
+    await env.DB.prepare(
+      `INSERT INTO book_chapters
+       (id, character_id, chapter_order, title, subtitle, content, image_url, image_caption, published, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+      .bind(
+        chapId,
+        charId,
+        nextOrder,
+        title.slice(0, 120),
+        subtitle,
+        String(body.content || '').slice(0, 20000),
+        sanitizeUrl(body.image_url),
+        String(body.image_caption || '').trim().slice(0, 180),
+        body.published === false || body.published === 0 ? 0 : 1,
+        nowIso,
+        nowIso,
+      )
+      .run()
+
+    await env.DB.prepare('UPDATE characters SET updated_at = ? WHERE id = ?').bind(nowIso, charId).run()
+    const created = await env.DB.prepare('SELECT * FROM book_chapters WHERE id = ?').bind(chapId).first()
+    return json({ chapter: created }, 201)
+  }
+
+  const chapterMatch = path.match(/^\/api\/chapters\/([^/]+)$/)
+  if (chapterMatch && method === 'PATCH') {
+    const chapId = decodeURIComponent(chapterMatch[1])
+    const user = await getAuthUser(request, env.DB)
+    if (!user) return json({ error: 'Iniciá sesión.' }, 401)
+
+    const row = await env.DB.prepare(
+      `SELECT ch.*, c.user_id as owner_id
+       FROM book_chapters ch
+       JOIN characters c ON c.id = ch.character_id
+       WHERE ch.id = ?`,
+    )
+      .bind(chapId)
+      .first()
+    if (!row) return json({ error: 'Capítulo no encontrado.' }, 404)
+    if (!canWriteBooks(user) || (row.owner_id !== user.id && user.role !== 'admin')) {
+      return json({ error: 'No tenés permiso para editar este capítulo.' }, 403)
+    }
+
+    const body = await readJson(request)
+    if (!body) return json({ error: 'Datos inválidos.' }, 400)
+
+    const nowIso = new Date().toISOString()
+    await env.DB.prepare(
+      `UPDATE book_chapters
+       SET title = ?, subtitle = ?, content = ?, image_url = ?, image_caption = ?, published = ?, updated_at = ?
+       WHERE id = ?`,
+    )
+      .bind(
+        body.title !== undefined ? String(body.title).trim().slice(0, 120) || row.title : row.title,
+        body.subtitle !== undefined ? String(body.subtitle || '').trim().slice(0, 140) : row.subtitle || '',
+        body.content !== undefined ? String(body.content).slice(0, 20000) : row.content,
+        body.image_url !== undefined ? sanitizeUrl(body.image_url) : row.image_url,
+        body.image_caption !== undefined ? String(body.image_caption).trim().slice(0, 180) : row.image_caption,
+        body.published !== undefined ? (body.published ? 1 : 0) : row.published,
+        nowIso,
+        chapId,
+      )
+      .run()
+
+    await env.DB.prepare('UPDATE characters SET updated_at = ? WHERE id = ?')
+      .bind(nowIso, row.character_id)
+      .run()
+
+    const updated = await env.DB.prepare('SELECT * FROM book_chapters WHERE id = ?').bind(chapId).first()
+    return json({ chapter: updated })
+  }
+
+  if (chapterMatch && method === 'DELETE') {
+    const chapId = decodeURIComponent(chapterMatch[1])
+    const user = await getAuthUser(request, env.DB)
+    if (!user) return json({ error: 'Iniciá sesión.' }, 401)
+
+    const row = await env.DB.prepare(
+      `SELECT ch.id, c.user_id as owner_id
+       FROM book_chapters ch
+       JOIN characters c ON c.id = ch.character_id
+       WHERE ch.id = ?`,
+    )
+      .bind(chapId)
+      .first()
+    if (!row) return json({ error: 'Capítulo no encontrado.' }, 404)
+    if (!canWriteBooks(user) || (row.owner_id !== user.id && user.role !== 'admin')) {
+      return json({ error: 'No tenés permiso para borrar este capítulo.' }, 403)
+    }
+
+    await env.DB.prepare('DELETE FROM book_chapters WHERE id = ?').bind(chapId).run()
+    return json({ ok: true })
+  }
+
+  // ---------- TABLÓN DE ANUNCIOS DE LA HERMANDAD (EVENTOS + PETICIONES C.O.D. -50%, 24HS) ----------
+  if (path === '/api/board' && method === 'GET') {
+    const nowIso = new Date().toISOString()
+
+    // Limpiar en segundo plano anuncios vencidos con más de 48hs para mantener D1 liviana
+    const pruneBeforeIso = new Date(Date.now() - 48 * 60 * 60 * 1000).toISOString()
+    ctx.waitUntil(
+      env.DB.prepare('DELETE FROM board_posts WHERE expires_at < ?')
+        .bind(pruneBeforeIso)
+        .run()
+        .catch(() => {}),
+    )
+
+    const [postsRes, contribRes] = await Promise.all([
+      env.DB.prepare(
+        `SELECT * FROM board_posts
+         WHERE expires_at > ?
+         ORDER BY
+           CASE WHEN status = 'open' THEN 0 ELSE 1 END ASC,
+           CASE WHEN type = 'event' THEN 0 ELSE 1 END ASC,
+           created_at DESC
+         LIMIT 40`,
+      )
+        .bind(nowIso)
+        .all(),
+      env.DB.prepare(
+        `SELECT c.* FROM board_contributions c
+         JOIN board_posts p ON p.id = c.post_id
+         WHERE p.expires_at > ?
+         ORDER BY c.created_at ASC`,
+      )
+        .bind(nowIso)
+        .all()
+        .catch(() => ({ results: [] })),
+    ])
+
+    const contribByPost = new Map()
+    for (const c of contribRes.results || []) {
+      const list = contribByPost.get(c.post_id) || []
+      list.push(c)
+      contribByPost.set(c.post_id, list)
+    }
+
+    const posts = (postsRes.results || []).map((p) => ({
+      ...p,
+      author_avatar: proxyBlizzardImageUrl(p.author_avatar || ''),
+      contributions: contribByPost.get(p.id) || [],
+    }))
+
+    return json({ posts, now: nowIso }, 200, { 'Cache-Control': 'no-store' })
+  }
+
+  if (path === '/api/board' && method === 'POST') {
+    const user = await getAuthUser(request, env.DB)
+    if (!user) return json({ error: 'Iniciá sesión para publicar en el tablón.' }, 401)
+    if (!canWriteBooks(user)) {
+      return json(
+        {
+          error:
+            'Tu cuenta aún no está habilitada como Miembro. Pedile a un oficial que apruebe tu personaje.',
+        },
+        403,
+      )
+    }
+
+    const body = await readJson(request)
+    if (!body) return json({ error: 'Datos inválidos.' }, 400)
+
+    const type = body.type === 'event' ? 'event' : 'request'
+    if (type === 'event' && user.role !== 'admin') {
+      return json(
+        { error: 'Solo el Líder y los Oficiales pueden publicar eventos oficiales de la hermandad.' },
+        403,
+      )
+    }
+
+    const nowMs = Date.now()
+    const nowIso = new Date(nowMs).toISOString()
+    const expiresAt = new Date(nowMs + 24 * 60 * 60 * 1000).toISOString()
+    const id = `board-${crypto.randomUUID()}`
+
+    const authorName = String(user.main_character_name || user.username || 'Miembro Starbomb').trim()
+
+    if (type === 'event') {
+      const title = String(body.title || '').trim().slice(0, 100)
+      const description = String(body.description || '').trim().slice(0, 500)
+      const eventDateLabel = String(body.event_date_label || '').trim().slice(0, 60)
+      const eventLocation = String(body.event_location || '').trim().slice(0, 90)
+      if (title.length < 3) {
+        return json({ error: 'El evento necesita un título (mínimo 3 caracteres).' }, 400)
+      }
+
+      const trackedAuthor = await env.DB.prepare(
+        'SELECT avatar_url FROM tracked_characters WHERE name_key = ?',
+      )
+        .bind(normalizeCharacterKey(authorName))
+        .first()
+        .catch(() => null)
+      const resolvedAvatar = sanitizeUrl(trackedAuthor?.avatar_url) || sanitizeUrl(user.avatar_url)
+
+      await env.DB.prepare(
+        `INSERT INTO board_posts
+         (id, type, author_user_id, author_name, author_avatar, title, description, event_date_label, event_location, status, expires_at, created_at)
+         VALUES (?, 'event', ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)`,
+      )
+        .bind(
+          id,
+          user.id,
+          authorName,
+          resolvedAvatar,
+          title,
+          description,
+          eventDateLabel,
+          eventLocation,
+          expiresAt,
+          nowIso,
+        )
+        .run()
+
+      const created = await env.DB.prepare('SELECT * FROM board_posts WHERE id = ?').bind(id).first()
+      return json(
+        {
+          post: {
+            ...created,
+            author_avatar: proxyBlizzardImageUrl(created.author_avatar || ''),
+            contributions: [],
+          },
+        },
+        201,
+      )
+    }
+
+    // Tipo: Petición de recurso (Contra Reembolso -50% Hermandad)
+    const itemId = Math.max(0, Math.floor(Number(body.item_id) || 0))
+    const itemName = String(body.item_name || '').trim().slice(0, 80)
+    const itemCategory = String(body.item_category || '').trim().slice(0, 40)
+    const quantityTotal = Math.floor(Number(body.quantity_total) || 0)
+    const recipientCharacter =
+      String(body.recipient_character || '').trim().slice(0, 40) || authorName
+    const description = String(body.description || '').trim().slice(0, 280)
+
+    if (itemName.length < 2) {
+      return json({ error: 'Indicá qué recurso necesitás (mínimo 2 caracteres).' }, 400)
+    }
+    if (!Number.isFinite(quantityTotal) || quantityTotal < 1 || quantityTotal > 9999) {
+      return json({ error: 'La cantidad debe estar entre 1 y 9999 unidades.' }, 400)
+    }
+
+    // Buscar precio real de Subasta en D1 si existe item_id; si no, usar la referencia recibida
+    let unitAhCopper = Math.max(0, Math.round(Number(body.unit_ah_copper) || 0))
+    if (itemId > 0 && !body.custom_price) {
+      const ahRow = await env.DB.prepare('SELECT price_copper FROM ah_prices WHERE item_id = ?')
+        .bind(itemId)
+        .first()
+        .catch(() => null)
+      if (ahRow && Number(ahRow.price_copper) > 0) {
+        unitAhCopper = Math.round(Number(ahRow.price_copper))
+      }
+    }
+    const unitCodCopper = unitAhCopper > 0 ? Math.max(1, Math.round(unitAhCopper * 0.5)) : 0
+    const title = `${quantityTotal} × ${itemName}`
+
+    const trackedRecipient = await env.DB.prepare(
+      'SELECT avatar_url FROM tracked_characters WHERE name_key = ?',
+    )
+      .bind(normalizeCharacterKey(recipientCharacter))
+      .first()
+      .catch(() => null)
+    const resolvedAvatar = sanitizeUrl(trackedRecipient?.avatar_url) || sanitizeUrl(user.avatar_url)
+
+    await env.DB.prepare(
+      `INSERT INTO board_posts
+       (id, type, author_user_id, author_name, author_avatar, title, description, item_id, item_name, item_category,
+        quantity_total, quantity_delivered, unit_ah_copper, unit_cod_copper, recipient_character, status, expires_at, created_at)
+       VALUES (?, 'request', ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, 'open', ?, ?)`,
+    )
+      .bind(
+        id,
+        user.id,
+        authorName,
+        resolvedAvatar,
+        title,
+        description,
+        itemId,
+        itemName,
+        itemCategory,
+        quantityTotal,
+        unitAhCopper,
+        unitCodCopper,
+        recipientCharacter,
+        expiresAt,
+        nowIso,
+      )
+      .run()
+
+    const created = await env.DB.prepare('SELECT * FROM board_posts WHERE id = ?').bind(id).first()
+    return json(
+      {
+        post: {
+          ...created,
+          author_avatar: proxyBlizzardImageUrl(created.author_avatar || ''),
+          contributions: [],
+        },
+      },
+      201,
+    )
+  }
+
+  const boardFulfillMatch = path.match(/^\/api\/board\/([^/]+)\/fulfill$/)
+  if (boardFulfillMatch && method === 'POST') {
+    const postId = decodeURIComponent(boardFulfillMatch[1])
+    const user = await getAuthUser(request, env.DB)
+    if (!user) return json({ error: 'Iniciá sesión para tomar una petición.' }, 401)
+    if (!canWriteBooks(user)) {
+      return json({ error: 'Solo los Miembros aprobados pueden tomar peticiones del tablón.' }, 403)
+    }
+
+    const body = await readJson(request)
+    if (!body) return json({ error: 'Datos inválidos.' }, 400)
+
+    const nowIso = new Date().toISOString()
+    const post = await env.DB.prepare('SELECT * FROM board_posts WHERE id = ?').bind(postId).first()
+    if (!post) return json({ error: 'Anuncio no encontrado.' }, 404)
+    if (post.type !== 'request') {
+      return json({ error: 'Este anuncio es un evento, no una petición de recursos.' }, 400)
+    }
+    if (post.expires_at <= nowIso) {
+      return json({ error: 'Este anuncio ya expiró (superó las 24 hs).' }, 410)
+    }
+    if (post.status === 'completed' || post.quantity_delivered >= post.quantity_total) {
+      return json({ error: 'Esta petición ya fue entregada por completo.' }, 409)
+    }
+
+    const remaining = Math.max(0, Number(post.quantity_total) - Number(post.quantity_delivered))
+    const qty = Math.floor(Number(body.quantity) || 0)
+    if (!Number.isFinite(qty) || qty < 1 || qty > remaining) {
+      return json(
+        { error: `Podés entregar entre 1 y ${remaining} unidades restantes.` },
+        400,
+      )
+    }
+
+    const contributorName =
+      String(body.contributor_name || '').trim().slice(0, 40) ||
+      String(user.main_character_name || user.username || 'Miembro Starbomb').trim()
+    const note = String(body.note || '').trim().slice(0, 140)
+    const codTotalCopper = Math.max(0, Number(post.unit_cod_copper || 0)) * qty
+
+    // Actualización condicional atómica para evitar sobre-entrega concurrente
+    const updateRes = await env.DB.prepare(
+      `UPDATE board_posts
+       SET quantity_delivered = quantity_delivered + ?,
+           status = CASE WHEN quantity_delivered + ? >= quantity_total THEN 'completed' ELSE 'open' END,
+           completed_at = CASE WHEN quantity_delivered + ? >= quantity_total THEN ? ELSE completed_at END
+       WHERE id = ?
+         AND type = 'request'
+         AND status = 'open'
+         AND (quantity_total - quantity_delivered) >= ?
+         AND expires_at > ?`,
+    )
+      .bind(qty, qty, qty, nowIso, postId, qty, nowIso)
+      .run()
+
+    if (!updateRes?.meta?.changes) {
+      return json(
+        { error: 'Otro miembro acaba de tomar parte de esta petición. Actualizá el tablón.' },
+        409,
+      )
+    }
+
+    const contribId = `bcon-${crypto.randomUUID()}`
+    await env.DB.prepare(
+      `INSERT INTO board_contributions
+       (id, post_id, contributor_user_id, contributor_name, quantity, cod_total_copper, note, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+      .bind(contribId, postId, user.id, contributorName, qty, codTotalCopper, note, nowIso)
+      .run()
+
+    const [updatedPost, contribList] = await Promise.all([
+      env.DB.prepare('SELECT * FROM board_posts WHERE id = ?').bind(postId).first(),
+      env.DB.prepare(
+        'SELECT * FROM board_contributions WHERE post_id = ? ORDER BY created_at ASC',
+      )
+        .bind(postId)
+        .all(),
+    ])
+
+    return json({
+      post: {
+        ...updatedPost,
+        author_avatar: proxyBlizzardImageUrl(updatedPost.author_avatar || ''),
+        contributions: contribList.results || [],
+      },
+      codTotalCopper,
+      deliveredQty: qty,
+    })
+  }
+
+  const boardItemMatch = path.match(/^\/api\/board\/([^/]+)$/)
+  if (boardItemMatch && method === 'DELETE') {
+    const postId = decodeURIComponent(boardItemMatch[1])
+    const user = await getAuthUser(request, env.DB)
+    if (!user) return json({ error: 'Iniciá sesión.' }, 401)
+
+    const post = await env.DB.prepare('SELECT * FROM board_posts WHERE id = ?').bind(postId).first()
+    if (!post) return json({ error: 'Anuncio no encontrado.' }, 404)
+    if (!canWriteBooks(user) || (post.author_user_id !== user.id && user.role !== 'admin')) {
+      return json({ error: 'Solo el autor o un Oficial puede retirar este anuncio.' }, 403)
+    }
+
+    await env.DB.prepare('DELETE FROM board_contributions WHERE post_id = ?').bind(postId).run()
+    await env.DB.prepare('DELETE FROM board_posts WHERE id = ?').bind(postId).run()
+    return json({ ok: true })
+  }
+
+  // ---------- CRÓNICAS DE HERMANDAD (BLIZZARD API + DISCORD SOLO LECTURA) ----------
+  if (path === '/api/discord-logs' && method === 'GET') {
+    const configured = isDiscordConfigured(env)
+    const blizzardConfigured = isBlizzardConfigured(env)
+    const lastSyncRow = await env.DB.prepare(
+      "SELECT value FROM guild_meta WHERE key = 'last_discord_sync'",
+    ).first()
+    const lastGuildSyncRow = await env.DB.prepare(
+      "SELECT value FROM guild_meta WHERE key = 'last_guild_sync'",
+    ).first()
+    const channelNameRow = await env.DB.prepare(
+      "SELECT value FROM guild_meta WHERE key = 'discord_channel_name'",
+    ).first()
+    const lastSync = lastGuildSyncRow?.value || lastSyncRow?.value || null
+    const detectedChannelName = blizzardConfigured && !configured
+      ? 'WoW Forever · EU-RP'
+      : channelNameRow?.value || env.DISCORD_CHANNEL_NAME || '#cronicas-rol'
+
+    // Si Blizzard está configurado y pasaron más de 30 min, refresca progresos (nivel, profesiones, equipo) en segundo plano
+    if (blizzardConfigured) {
+      const guildStale =
+        !lastGuildSyncRow?.value ||
+        Date.now() - new Date(lastGuildSyncRow.value).getTime() > AH_SYNC_INTERVAL_MS
+      if (guildStale) {
+        ctx.waitUntil(
+          syncBlizzardGuildRoster(env).catch((err) => {
+            console.error(JSON.stringify({ event: 'blizzard_chronicles_sync_error', error: String(err) }))
+          }),
+        )
+      }
+    }
+
+    // Si Discord está configurado y pasaron más de 5 minutos, refresca en segundo plano
+    if (configured) {
+      const stale =
+        !lastSyncRow?.value || Date.now() - new Date(lastSyncRow.value).getTime() > 5 * 60 * 1000
+      if (stale) {
+        ctx.waitUntil(
+          syncDiscordChannelReadOnly(env).catch((err) => {
+            console.error(JSON.stringify({ event: 'discord_sync_error', error: String(err) }))
+          }),
+        )
+      }
+    }
+
+    const author = (url.searchParams.get('author') || '').trim().toLowerCase()
+    const category = (url.searchParams.get('category') || '').trim().toLowerCase()
+    const q = (url.searchParams.get('q') || '').trim().toLowerCase()
+
+    const { results } = await env.DB.prepare(
+      'SELECT * FROM discord_logs ORDER BY posted_at DESC LIMIT 120',
+    ).all()
+
+    const allLogs = (results || []).map((row) => ({
+      ...row,
+      author_avatar: proxyBlizzardImageUrl(row.author_avatar || ''),
+      attachments: (() => {
+        try {
+          return JSON.parse(row.attachments_json || '[]')
+        } catch {
+          return []
+        }
+      })(),
+    }))
+
+    const authors = [...new Set(allLogs.map((l) => l.character_tag || l.author_name))].sort()
+
+    let filtered = allLogs
+    if (author) {
+      filtered = filtered.filter(
+        (l) =>
+          l.author_name.toLowerCase() === author || (l.character_tag || '').toLowerCase() === author,
+      )
+    }
+    if (category && category !== 'all') {
+      filtered = filtered.filter((l) => l.category.toLowerCase() === category)
+    }
+    if (q) {
+      filtered = filtered.filter(
+        (l) =>
+          l.content.toLowerCase().includes(q) ||
+          l.author_name.toLowerCase().includes(q) ||
+          (l.character_tag || '').toLowerCase().includes(q),
+      )
+    }
+
+    return jsonCached(
+      request,
+      {
+        logs: filtered,
+        authors,
+        discordConfigured: configured,
+        blizzardConfigured,
+        channelName: detectedChannelName,
+        lastSync,
+      },
+      { maxAge: 120, swr: 300 },
+    )
+  }
+
+  if (path === '/api/discord-logs/sync' && method === 'POST') {
+    const user = await getAuthUser(request, env.DB)
+    if (!user || user.role !== 'admin') {
+      return json({ error: 'Solo los administradores pueden forzar la sincronización de Crónicas.' }, 403)
+    }
+    try {
+      let guildResult = null
+      let discordResult = null
+      if (isBlizzardConfigured(env)) {
+        guildResult = await syncBlizzardGuildRoster(env)
+      }
+      if (isDiscordConfigured(env)) {
+        discordResult = await syncDiscordChannelReadOnly(env)
+      }
+      if (!guildResult && !discordResult) {
+        return json({
+          synced: false,
+          count: 0,
+          message: 'No hay credenciales de Blizzard ni de Discord configuradas todavía.',
+        })
+      }
+      return json({
+        synced: true,
+        count: (guildResult?.chroniclesCreated || 0) + (discordResult?.count || 0),
+        profilesUpdated: guildResult?.membersCount || discordResult?.profilesUpdated || 0,
+        equipmentFetched: guildResult?.equipmentFetched || 0,
+        blizzardSynced: Boolean(guildResult?.synced),
+        discordSynced: Boolean(discordResult?.synced),
+      })
+    } catch (err) {
+      console.error(JSON.stringify({ event: 'chronicles_manual_sync_failed', error: String(err) }))
+      return json({ error: err.message || 'No se pudieron sincronizar las Crónicas.' }, 502)
+    }
+  }
+
+  // ---------- PERFILES AUTOMÁTICOS (WOW FOREVER TRACKER DESDE DISCORD) ----------
+  if (path === '/api/profiles' && method === 'GET') {
+    const configured = isDiscordConfigured(env)
+    const lastSyncRow = await env.DB.prepare(
+      "SELECT value FROM guild_meta WHERE key = 'last_discord_sync'",
+    ).first()
+    const channelNameRow = await env.DB.prepare(
+      "SELECT value FROM guild_meta WHERE key = 'discord_channel_name'",
+    ).first()
+
+    let rows = []
+    try {
+      const res = await env.DB.prepare(
+        'SELECT * FROM tracked_characters ORDER BY last_seen_at DESC',
+      ).all()
+      rows = res.results || []
+    } catch {
+      await env.DB.prepare(
+        `CREATE TABLE IF NOT EXISTS tracked_characters (
+          name_key TEXT PRIMARY KEY,
+          display_name TEXT NOT NULL,
+          level INTEGER NOT NULL DEFAULT 0,
+          avatar_url TEXT NOT NULL DEFAULT '',
+          professions_json TEXT NOT NULL DEFAULT '{}',
+          recent_events_json TEXT NOT NULL DEFAULT '[]',
+          events_count INTEGER NOT NULL DEFAULT 0,
+          last_seen_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+        )`,
+      ).run()
+    }
+
+    // Si todavía está vacío pero ya hay logs reales en discord_logs, reconstruye automáticamente una vez
+    if (rows.length === 0) {
+      const backfilled = await backfillTrackedCharactersFromLogs(env.DB)
+      if (backfilled > 0) {
+        const res = await env.DB.prepare(
+          'SELECT * FROM tracked_characters ORDER BY last_seen_at DESC',
+        ).all()
+        rows = res.results || []
+      }
+    }
+
+    // Cruzar con Grimorios/Libros de /biblioteca por nombre de personaje
+    const { results: books } = await env.DB.prepare(
+      'SELECT id, name, race, class_name, book_title, book_skin, avatar_url FROM characters',
+    ).all()
+    const booksByName = new Map()
+    for (const b of books || []) {
+      booksByName.set(normalizeCharacterKey(b.name), b)
+    }
+
+    const q = (url.searchParams.get('q') || '').trim().toLowerCase()
+    const profFilter = (url.searchParams.get('profession') || '').trim().toLowerCase()
+
+    let profiles = rows.map((row) => {
+      const parsed = parseTrackedProfileRow(row)
+      const linkedBook = booksByName.get(parsed.name_key) || null
+      return {
+        ...parsed,
+        avatar_url: parsed.avatar_url || linkedBook?.avatar_url || '',
+        book: linkedBook
+          ? {
+              id: linkedBook.id,
+              book_title: linkedBook.book_title,
+              race: linkedBook.race,
+              class_name: linkedBook.class_name,
+              book_skin: linkedBook.book_skin,
+            }
+          : null,
+      }
+    })
+
+    if (profFilter && profFilter !== 'all') {
+      profiles = profiles.filter((p) => p.professions.some((pr) => pr.id === profFilter))
+    }
+    if (q) {
+      profiles = profiles.filter(
+        (p) =>
+          p.display_name.toLowerCase().includes(q) ||
+          p.professions.some((pr) => pr.name.toLowerCase().includes(q)) ||
+          (p.book?.class_name || '').toLowerCase().includes(q),
+      )
+    }
+
+    return jsonCached(
+      request,
+      {
+        profiles,
+        totalTracked: rows.length,
+        discordConfigured: configured,
+        channelName: channelNameRow?.value || env.DISCORD_CHANNEL_NAME || '#cronicas-rol',
+        lastSync: lastSyncRow?.value || null,
+      },
+      { maxAge: 120, swr: 300 },
+    )
+  }
+
+  // ---------- MIEMBROS DE LA HERMANDAD (PERFILES POR PERSONA + ALTERS + BLIZZARD API) ----------
+  if (path === '/api/members' && method === 'GET') {
+    const configured = isDiscordConfigured(env)
+    const blizzardConfigured = isBlizzardConfigured(env)
+
+    const [
+      metaRes,
+      usersRes,
+      charsRes,
+      trackedRes,
+      iconMap,
+      achievementTotalsByUser,
+    ] = await Promise.all([
+      env.DB.prepare(
+        `SELECT key, value FROM guild_meta
+         WHERE key IN ('last_guild_sync', 'guild_sync_source', 'last_discord_sync', 'discord_channel_name')`,
+      ).all(),
+      env.DB.prepare(
+        `SELECT id, main_character_name, role, created_at
+         FROM users
+         WHERE role IN ('member', 'admin')
+         ORDER BY CASE role WHEN 'admin' THEN 0 ELSE 1 END, created_at ASC`,
+      ).all(),
+      env.DB.prepare(
+        `SELECT c.id, c.user_id, c.name, c.title, c.race, c.class_name, c.avatar_url,
+                c.book_title, c.book_skin, c.updated_at,
+                (SELECT COUNT(*) FROM book_chapters ch WHERE ch.character_id = c.id AND ch.published = 1) as chapter_count
+         FROM characters c
+         ORDER BY c.updated_at DESC`,
+      ).all(),
+      env.DB.prepare('SELECT * FROM tracked_characters ORDER BY last_seen_at DESC')
+        .all()
+        .catch(() => ({ results: [] })),
+      loadItemIconsMap(env.DB),
+      loadAchievementTotalsByUser(env.DB),
+    ])
+
+    const metaMap = new Map((metaRes.results || []).map((r) => [r.key, r.value]))
+    const lastGuildSync = metaMap.get('last_guild_sync') || null
+    const guildSourceRow = { value: metaMap.get('guild_sync_source') || '' }
+    const lastDiscordSyncRow = { value: metaMap.get('last_discord_sync') || '' }
+    const channelNameRow = { value: metaMap.get('discord_channel_name') || '' }
+
+    if (blizzardConfigured) {
+      const stale =
+        !lastGuildSync || Date.now() - new Date(lastGuildSync).getTime() > AH_SYNC_INTERVAL_MS
+      if (stale) {
+        ctx.waitUntil(
+          syncBlizzardGuildRoster(env).catch((err) => {
+            console.error(JSON.stringify({ event: 'blizzard_guild_sync_error', error: String(err) }))
+          }),
+        )
+      }
+    }
+
+    const userRows = usersRes.results || []
+    const charRows = charsRes.results || []
+    let trackedRows = trackedRes.results || []
+
+    if (trackedRows.length === 0) {
+      const backfilled = await backfillTrackedCharactersFromLogs(env.DB)
+      if (backfilled > 0) {
+        const res = await env.DB.prepare(
+          'SELECT * FROM tracked_characters ORDER BY last_seen_at DESC',
+        ).all()
+        trackedRows = res.results || []
+      }
+    }
+
+    const trackedList = trackedRows.map((row) => parseTrackedProfileRow(row, iconMap))
+
+    // Si algún ítem equipado aún no tiene ícono en caché D1, resolver un lote en segundo plano
+    if (blizzardConfigured) {
+      const missingIconIds = []
+      for (const t of trackedList) {
+        for (const it of Object.values(t.equipment_compact || {})) {
+          if (it?.id && !it.icon) missingIconIds.push(it.id)
+        }
+      }
+      if (missingIconIds.length > 0) {
+        ctx.waitUntil(
+          resolveMissingItemIcons(env, missingIconIds, 24).catch((err) => {
+            console.error(JSON.stringify({ event: 'bg_item_icons_error', error: String(err) }))
+          }),
+        )
+      }
+    }
+    const charsByUser = new Map()
+    const userByCharKey = new Map()
+    const userByMainKey = new Map()
+
+    for (const u of userRows || []) {
+      charsByUser.set(u.id, [])
+      const mainKey = normalizeCharacterKey(u.main_character_name)
+      if (mainKey && !userByMainKey.has(mainKey)) {
+        userByMainKey.set(mainKey, u.id)
+      }
+    }
+
+    for (const c of charRows || []) {
+      if (charsByUser.has(c.user_id)) {
+        charsByUser.get(c.user_id).push(c)
+        const key = normalizeCharacterKey(c.name)
+        if (key && !userByCharKey.has(key)) {
+          userByCharKey.set(key, c.user_id)
+        }
+      }
+    }
+
+    // Asignar cada personaje del Tracker a su Miembro dueño (vínculo explícito -> alter -> personaje principal)
+    const trackedByUser = new Map()
+    const unlinkedTracked = []
+
+    for (const t of trackedList) {
+      let ownerId = ''
+      if (t.owner_user_id && charsByUser.has(t.owner_user_id)) {
+        ownerId = t.owner_user_id
+      } else if (userByCharKey.has(t.name_key)) {
+        ownerId = userByCharKey.get(t.name_key)
+      } else if (userByMainKey.has(t.name_key)) {
+        ownerId = userByMainKey.get(t.name_key)
+      }
+
+      if (ownerId) {
+        if (!trackedByUser.has(ownerId)) trackedByUser.set(ownerId, [])
+        trackedByUser.get(ownerId).push(t)
+      } else {
+        unlinkedTracked.push(t)
+      }
+    }
+
+    const members = (userRows || [])
+      .map((u) => {
+        const userChars = charsByUser.get(u.id) || []
+        const userTracked = trackedByUser.get(u.id) || []
+        const displayName =
+          String(u.main_character_name || '').trim() ||
+          userChars[0]?.name ||
+          userTracked[0]?.display_name ||
+          'Miembro Starbomb'
+
+        // Fusionar libros/alters con su respectivo estado del Tracker
+        const trackedByKey = new Map(userTracked.map((t) => [t.name_key, t]))
+        const consumedTrackedKeys = new Set()
+        const combinedCharacters = []
+
+        for (const c of userChars) {
+          const key = normalizeCharacterKey(c.name)
+          const matchedTracker = trackedByKey.get(key) || null
+          if (matchedTracker) consumedTrackedKeys.add(key)
+
+          combinedCharacters.push({
+            key: `book:${c.id}`,
+            name: c.name,
+            name_key: key,
+            race: c.race,
+            class_name: c.class_name,
+            role: matchedTracker?.role || inferCharacterRole(c.class_name, []),
+            spec_name: matchedTracker?.spec_name || '',
+            points_split: matchedTracker?.points_split || '',
+            guild_rank: matchedTracker?.guild_rank ?? 99,
+            title: c.title,
+            avatar_url: matchedTracker?.avatar_url || c.avatar_url || '',
+            level: matchedTracker?.level || 0,
+            professions: matchedTracker?.professions || [],
+            equipment: matchedTracker?.equipment_compact || {},
+            equipment_summary: matchedTracker?.equipment_summary || summarizeEquipment({}),
+            stats: matchedTracker?.stats || null,
+            recent_events: matchedTracker?.recent_events || [],
+            last_seen_at: matchedTracker?.last_seen_at || c.updated_at,
+            claimed: Boolean(matchedTracker?.owner_user_id === u.id),
+            book: {
+              id: c.id,
+              book_title: c.book_title,
+              book_skin: c.book_skin,
+              chapter_count: Number(c.chapter_count || 0),
+            },
+          })
+        }
+
+        // Personajes sincronizados (Blizzard / Tracker) vinculados a este miembro que todavía no tienen Grimorio
+        for (const t of userTracked) {
+          if (consumedTrackedKeys.has(t.name_key)) continue
+          combinedCharacters.push({
+            key: `tracked:${t.name_key}`,
+            name: t.display_name,
+            name_key: t.name_key,
+            race: t.race || '',
+            class_name: t.class_name || '',
+            role: t.role || inferCharacterRole(t.class_name || '', []),
+            spec_name: t.spec_name || '',
+            points_split: t.points_split || '',
+            guild_rank: t.guild_rank,
+            title: '',
+            avatar_url: t.avatar_url || '',
+            level: t.level || 0,
+            professions: t.professions || [],
+            equipment: t.equipment_compact || {},
+            equipment_summary: t.equipment_summary || summarizeEquipment({}),
+            stats: t.stats || null,
+            recent_events: t.recent_events || [],
+            last_seen_at: t.last_seen_at,
+            claimed: t.owner_user_id === u.id,
+            book: null,
+          })
+        }
+
+        // Ordenar personajes del miembro: mayor nivel / actividad más reciente primero
+        combinedCharacters.sort(
+          (a, b) =>
+            (b.level || 0) - (a.level || 0) ||
+            (b.professions?.length || 0) - (a.professions?.length || 0),
+        )
+
+        const highestLevel = combinedCharacters.reduce((m, c) => Math.max(m, c.level || 0), 0)
+        const primaryAvatar = combinedCharacters.find((c) => c.avatar_url)?.avatar_url || ''
+        const lastSeenAt =
+          combinedCharacters
+            .map((c) => c.last_seen_at)
+            .filter(Boolean)
+            .sort()
+            .pop() || u.created_at
+
+        // Resumen de profesiones del miembro (mejor nivel por profesión entre sus alters)
+        const profSummaryMap = new Map()
+        for (const c of combinedCharacters) {
+          for (const pr of c.professions || []) {
+            const prev = profSummaryMap.get(pr.id)
+            if (!prev || pr.skill > prev.skill) {
+              profSummaryMap.set(pr.id, pr)
+            }
+          }
+        }
+
+        const achTotals = achievementTotalsByUser.get(u.id) || {
+          points: 0,
+          unlockedCount: 0,
+          featsCount: 0,
+        }
+
+        return {
+          id: u.id,
+          display_name: displayName,
+          role: u.role,
+          highest_level: highestLevel,
+          primary_avatar_url: primaryAvatar,
+          character_count: combinedCharacters.length,
+          characters: combinedCharacters,
+          professions: Array.from(profSummaryMap.values()),
+          achievement_points: achTotals.points,
+          achievement_count: achTotals.unlockedCount,
+          feats_count: achTotals.featsCount,
+          last_seen_at: lastSeenAt,
+        }
+      })
+      .filter((m) => m.display_name !== 'Miembro Starbomb' || m.character_count > 0)
+
+    unlinkedTracked.sort(
+      (a, b) => (a.guild_rank ?? 99) - (b.guild_rank ?? 99) || (b.level || 0) - (a.level || 0),
+    )
+
+    return jsonCached(
+      request,
+      {
+        members,
+        unlinkedTracked: unlinkedTracked.map((t) => {
+          const {
+            equipment: _omitFullEquip,
+            talents: _omitFullTalents,
+            equipment_compact,
+            ...rest
+          } = t
+          return {
+            ...rest,
+            equipment: equipment_compact || {},
+          }
+        }),
+        discordConfigured: configured,
+        blizzardConfigured,
+        guildSyncSource: guildSourceRow?.value || 'Blizzard API · WoW Forever EU-RP',
+        channelName: channelNameRow?.value || env.DISCORD_CHANNEL_NAME || '#cronicas-rol',
+        lastSync: lastGuildSync || lastDiscordSyncRow?.value || null,
+      },
+      { maxAge: 120, swr: 300 },
+    )
+  }
+
+  // ---------- FICHA UNIFICADA DE PERSONAJE (ARMERÍA + STATS + PROFESIONES + CRÓNICAS + LIBRO) ----------
+  const charSheetMatch = path.match(/^\/api\/characters\/([^/]+)$/)
+  if (charSheetMatch && method === 'GET') {
+    const rawParam = decodeURIComponent(charSheetMatch[1])
+    const nameKey = normalizeCharacterKey(rawParam)
+    if (!nameKey) return json({ error: 'Personaje inválido.' }, 400)
+
+    const trackedRow = await env.DB.prepare('SELECT * FROM tracked_characters WHERE name_key = ?')
+      .bind(nameKey)
+      .first()
+    const tracked = trackedRow ? parseTrackedProfileRow(trackedRow) : null
+
+    // Buscar si tiene Grimorio / Libro en la Biblioteca
+    const { results: allBooks } = await env.DB.prepare(
+      `SELECT c.id, c.user_id, c.name, c.title, c.race, c.class_name, c.avatar_url,
+              c.book_title, c.book_skin, c.summary, c.updated_at
+       FROM characters c`,
+    ).all()
+    const matchedBook =
+      (allBooks || []).find((b) => normalizeCharacterKey(b.name) === nameKey) || null
+
+    if (!tracked && !matchedBook) {
+      return json({ error: 'No encontramos la ficha de este personaje en Starbomb.' }, 404)
+    }
+
+    const displayName = tracked?.display_name || matchedBook?.name || rawParam
+
+    // Buscar dueño (sin exponer email ni datos privados)
+    let owner = null
+    const ownerUserId = tracked?.owner_user_id || matchedBook?.user_id || ''
+    if (ownerUserId) {
+      const uRow = await env.DB.prepare(
+        'SELECT id, main_character_name, role FROM users WHERE id = ?',
+      )
+        .bind(ownerUserId)
+        .first()
+      if (uRow) {
+        owner = {
+          id: uRow.id,
+          display_name: uRow.main_character_name || displayName,
+          role: uRow.role,
+        }
+      }
+    }
+
+    // Capítulos publicados si tiene Grimorio
+    let bookPayload = null
+    if (matchedBook) {
+      const { results: chapRows } = await env.DB.prepare(
+        `SELECT id, chapter_order, title, created_at
+         FROM book_chapters
+         WHERE character_id = ? AND published = 1
+         ORDER BY chapter_order ASC, created_at ASC`,
+      )
+        .bind(matchedBook.id)
+        .all()
+      bookPayload = {
+        id: matchedBook.id,
+        title: matchedBook.title || '',
+        book_title: matchedBook.book_title,
+        book_skin: matchedBook.book_skin,
+        summary: matchedBook.summary || '',
+        chapter_count: (chapRows || []).length,
+        chapters: chapRows || [],
+      }
+    }
+
+    // Crónicas del personaje
+    const { results: logRows } = await env.DB.prepare(
+      `SELECT * FROM discord_logs
+       WHERE LOWER(character_tag) = LOWER(?) OR LOWER(author_name) = LOWER(?)
+       ORDER BY posted_at DESC
+       LIMIT 30`,
+    )
+      .bind(displayName, displayName)
+      .all()
+
+    const chronicles = (logRows || []).map((row) => ({
+      ...row,
+      author_avatar: proxyBlizzardImageUrl(row.author_avatar || ''),
+      attachments: (() => {
+        try {
+          return JSON.parse(row.attachments_json || '[]')
+        } catch {
+          return []
+        }
+      })(),
+    }))
+
+    // Detalle en vivo desde Blizzard (equipamiento completo + stats + talentos + render 3D cuerpo completo)
+    let equipment = tracked?.equipment || {}
+    let stats = tracked?.stats || null
+    let talents = tracked?.talents || null
+    let professions = tracked?.professions || []
+    let professionsMapForDb = null
+    const charClassName = tracked?.class_name || matchedBook?.class_name || ''
+    let role = tracked?.role || inferCharacterRole(charClassName, [])
+    let avatarUrl = tracked?.avatar_url || matchedBook?.avatar_url || ''
+    let mainRenderUrl = avatarUrl ? avatarUrl.replace(/-avatar(?:-sd)?\.jpg$/i, '-main-raw.png') : ''
+    let liveSynced = false
+
+    const slug =
+      tracked?.blizzard_slug ||
+      displayName
+        .toLowerCase()
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/\s+/g, '-')
+
+    let blizzardProfileHidden = false
+    if (slug && isBlizzardConfigured(env)) {
+      const live = await fetchBlizzardCharacterLiveDetail(env, slug, charClassName)
+      if (live) {
+        blizzardProfileHidden = Boolean(live.profileHidden)
+        liveSynced = !blizzardProfileHidden
+        const hasNewEquip = Boolean(live.equipment && Object.keys(live.equipment).length > 0)
+        const hasNewTalents = Boolean(live.talents)
+        const hasNewProfs = Boolean(live.professions && Object.keys(live.professions).length > 0)
+        if (hasNewEquip) equipment = live.equipment
+        if (live.stats) stats = live.stats
+        if (hasNewTalents) {
+          talents = live.talents
+          role = live.talents.role || role
+        }
+        if (hasNewProfs) {
+          professionsMapForDb = live.professions
+          professions = Object.values(live.professions).sort((a, b) => (b.skill || 0) - (a.skill || 0))
+        }
+        if (live.avatarUrl) avatarUrl = live.avatarUrl
+        if (live.mainRenderUrl) mainRenderUrl = live.mainRenderUrl
+        if (tracked && (hasNewEquip || live.stats || hasNewTalents || hasNewProfs || live.avatarUrl)) {
+          ctx.waitUntil(
+            env.DB.prepare(
+              `UPDATE tracked_characters
+               SET equipment_json = ?,
+                   stats_json = ?,
+                   talents_json = ?,
+                   role = ?,
+                   professions_json = COALESCE(?, professions_json),
+                   avatar_url = CASE WHEN ? != '' THEN ? ELSE avatar_url END,
+                   updated_at = ?
+               WHERE name_key = ?`,
+            )
+              .bind(
+                JSON.stringify(equipment),
+                JSON.stringify(stats || {}),
+                JSON.stringify(talents || {}),
+                role || '',
+                professionsMapForDb ? JSON.stringify(professionsMapForDb) : null,
+                live.avatarUrl || '',
+                live.avatarUrl || '',
+                new Date().toISOString(),
+                nameKey,
+              )
+              .run()
+              .catch(() => {}),
+          )
+        }
+      }
+    }
+
+    // Resolver íconos oficiales de Blizzard para todas las piezas equipadas (caché permanente en D1)
+    const equippedIds = Object.values(equipment || {})
+      .map((it) => Number(it?.id || 0))
+      .filter((n) => n > 0)
+    const iconMap = await resolveMissingItemIcons(env, equippedIds, 18)
+    const equipmentWithIcons = attachEquipmentIcons(equipment, iconMap)
+
+    // Logros de la cuenta (si está vinculado) o vista previa del personaje
+    let achievementsPayload = null
+    if (owner?.id) {
+      const guildAch = await syncAndLoadGuildAchievements(env.DB, { publishChronicles: false })
+      const memberAch = guildAch.members.find((m) => m.id === owner.id)
+      if (memberAch) {
+        const unlockedList = Object.entries(memberAch.unlocked || {})
+          .map(([id, rec]) => {
+            const def = ACHIEVEMENTS_BY_ID[id]
+            if (!def) return null
+            return {
+              id,
+              title: def.title,
+              description: def.description,
+              icon: def.icon,
+              points: def.points || 0,
+              manual: Boolean(def.manual),
+              unlocked_at: rec.unlocked_at || null,
+              character_name: rec.character_name || '',
+            }
+          })
+          .filter(Boolean)
+          .sort((a, b) => Number(b.manual) - Number(a.manual) || b.points - a.points)
+
+        achievementsPayload = {
+          isAccount: true,
+          ownerId: owner.id,
+          points: memberAch.points,
+          totalPointsPossible: guildAch.summary.totalPointsPossible,
+          unlockedCount: memberAch.unlocked_count,
+          standardCount: guildAch.summary.standardCount,
+          featsCount: memberAch.feats_count,
+          unlockedList,
+        }
+      }
+    }
+    if (!achievementsPayload) {
+      achievementsPayload = buildCharacterPreviewAchievements({
+        display_name: displayName,
+        level: tracked?.level || 0,
+        professions,
+        equipment: equipmentWithIcons,
+      })
+    }
+
+    return jsonCached(
+      request,
+      {
+        character: {
+          name_key: nameKey,
+          display_name: displayName,
+          level: tracked?.level || 0,
+          race: tracked?.race || matchedBook?.race || '',
+          class_name: charClassName,
+          role,
+          spec_name: talents?.primarySpec || tracked?.spec_name || '',
+          points_split: talents?.pointsSplit || tracked?.points_split || '',
+          guild_rank: tracked?.guild_rank ?? 99,
+          title: matchedBook?.title || '',
+          avatar_url: proxyBlizzardImageUrl(avatarUrl),
+          main_render_url: proxyBlizzardImageUrl(mainRenderUrl),
+          blizzard_slug: slug,
+          professions,
+          equipment: equipmentWithIcons,
+          equipment_summary: summarizeEquipment(equipmentWithIcons, iconMap),
+          stats,
+          talents,
+          last_seen_at: tracked?.last_seen_at || matchedBook?.updated_at || null,
+          owner,
+          live_synced: liveSynced,
+          blizzard_profile_hidden: blizzardProfileHidden,
+        },
+        book: bookPayload,
+        chronicles,
+        achievements: achievementsPayload,
+        blizzardConfigured: isBlizzardConfigured(env),
+      },
+      { maxAge: 180, swr: 600 },
+    )
+  }
+
+  if (path === '/api/members/sync' && method === 'POST') {
+    const user = await getAuthUser(request, env.DB)
+    if (!user || user.role !== 'admin') {
+      return json(
+        { error: 'Solo los administradores pueden sincronizar el roster desde Blizzard.' },
+        403,
+      )
+    }
+    try {
+      const result = await syncBlizzardGuildRoster(env)
+      await syncAndLoadGuildAchievements(env.DB, { publishChronicles: true }).catch(() => {})
+      return json(result)
+    } catch (err) {
+      console.error(JSON.stringify({ event: 'blizzard_guild_manual_sync_failed', error: String(err) }))
+      return json(
+        { error: err.message || 'No se pudo sincronizar la hermandad con Blizzard API.' },
+        502,
+      )
+    }
+  }
+
+  // ---------- LOGROS POR CUENTA (AUTOMÁTICOS + PROEZAS DE FUERZA) ----------
+  if (path === '/api/achievements' && method === 'GET') {
+    const data = await syncAndLoadGuildAchievements(env.DB, { publishChronicles: false })
+    if (Array.isArray(data?.members)) {
+      data.members = data.members.map((m) => ({
+        ...m,
+        primary_avatar_url: proxyBlizzardImageUrl(m.primary_avatar_url || ''),
+      }))
+    }
+    return jsonCached(request, data, { maxAge: 120, swr: 300 })
+  }
+
+  if (path === '/api/achievements/grant' && method === 'POST') {
+    const user = await getAuthUser(request, env.DB)
+    if (!user || user.role !== 'admin') {
+      return json({ error: 'Solo los Oficiales pueden otorgar Proezas de Fuerza.' }, 403)
+    }
+    const body = await readJson(request)
+    if (!body) return json({ error: 'Datos inválidos.' }, 400)
+
+    const targetUserId = String(body.user_id || '').trim()
+    const achievementId = String(body.achievement_id || '').trim()
+    const note = String(body.note || '').trim().slice(0, 220)
+    const def = ACHIEVEMENTS_BY_ID[achievementId]
+
+    if (!targetUserId || !def || !def.manual) {
+      return json({ error: 'Seleccioná un miembro válido y una Proeza de Fuerza manual.' }, 400)
+    }
+
+    const targetUser = await env.DB.prepare(
+      "SELECT id, main_character_name FROM users WHERE id = ? AND role IN ('member', 'admin')",
+    )
+      .bind(targetUserId)
+      .first()
+    if (!targetUser) return json({ error: 'Miembro no encontrado.' }, 404)
+
+    const nowIso = new Date().toISOString()
+    const grantor = user.main_character_name || 'Oficial Starbomb'
+    const charName = targetUser.main_character_name || 'Miembro Starbomb'
+
+    await env.DB.prepare(
+      `INSERT INTO user_achievements (user_id, achievement_id, unlocked_at, character_name, granted_by, note)
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT(user_id, achievement_id) DO UPDATE SET
+         granted_by = excluded.granted_by,
+         note = excluded.note,
+         unlocked_at = excluded.unlocked_at`,
+    )
+      .bind(targetUserId, achievementId, nowIso, charName, grantor, note)
+      .run()
+
+    if (body.announce !== false) {
+      const logContent = note
+        ? `¡Recibió la Proeza de Fuerza «${def.title}» otorgada por ${grantor}!\n${note}`
+        : `¡Recibió la Proeza de Fuerza «${def.title}» otorgada por ${grantor}!\n${def.description}`
+      await env.DB.prepare(
+        `INSERT OR IGNORE INTO discord_logs
+         (id, author_name, author_avatar, character_tag, category, content, attachments_json, channel_name, posted_at)
+         VALUES (?, 'Proezas · Starbomb', '', ?, 'taberna', ?, '[]', 'WoW Forever · EU-RP', ?)`,
+      )
+        .bind(`feat-${targetUserId.slice(0, 8)}-${achievementId}-${Date.now().toString(36)}`, charName, logContent, nowIso)
+        .run()
+    }
+
+    return json({ ok: true, user_id: targetUserId, achievement_id: achievementId })
+  }
+
+  if (path === '/api/achievements/grant' && method === 'DELETE') {
+    const user = await getAuthUser(request, env.DB)
+    if (!user || user.role !== 'admin') {
+      return json({ error: 'Solo los Oficiales pueden revocar Proezas de Fuerza.' }, 403)
+    }
+    const body = await readJson(request)
+    const targetUserId = String(body?.user_id || url.searchParams.get('user_id') || '').trim()
+    const achievementId = String(body?.achievement_id || url.searchParams.get('achievement_id') || '').trim()
+    const def = ACHIEVEMENTS_BY_ID[achievementId]
+    if (!targetUserId || !def || !def.manual) {
+      return json({ error: 'Solo se pueden revocar Proezas de Fuerza manuales.' }, 400)
+    }
+    await env.DB.prepare('DELETE FROM user_achievements WHERE user_id = ? AND achievement_id = ?')
+      .bind(targetUserId, achievementId)
+      .run()
+    return json({ ok: true })
+  }
+
+  const claimMatch = path.match(/^\/api\/profiles\/([^/]+)\/claim$/)
+  if (claimMatch && method === 'POST') {
+    const user = await getAuthUser(request, env.DB)
+    if (!user) return json({ error: 'Iniciá sesión para vincular un personaje.' }, 401)
+    if (!canWriteBooks(user)) {
+      return json(
+        { error: 'Solo los miembros habilitados de Starbomb pueden vincular personajes.' },
+        403,
+      )
+    }
+
+    const nameKey = normalizeCharacterKey(decodeURIComponent(claimMatch[1]))
+    const existing = await env.DB.prepare('SELECT * FROM tracked_characters WHERE name_key = ?')
+      .bind(nameKey)
+      .first()
+    if (!existing) return json({ error: 'Personaje del Tracker no encontrado.' }, 404)
+
+    if (existing.owner_user_id && existing.owner_user_id !== user.id && user.role !== 'admin') {
+      return json(
+        { error: 'Este personaje ya está vinculado a otro miembro. Pedile a un Oficial si hubo un error.' },
+        409,
+      )
+    }
+
+    const body = (await readJson(request)) || {}
+    const targetUserId =
+      user.role === 'admin' && typeof body.user_id === 'string' && body.user_id.trim()
+        ? body.user_id.trim()
+        : user.id
+
+    await env.DB.prepare('UPDATE tracked_characters SET owner_user_id = ? WHERE name_key = ?')
+      .bind(targetUserId, nameKey)
+      .run()
+
+    return json({ ok: true, name_key: nameKey, owner_user_id: targetUserId })
+  }
+
+  if (claimMatch && method === 'DELETE') {
+    const user = await getAuthUser(request, env.DB)
+    if (!user) return json({ error: 'Iniciá sesión.' }, 401)
+    const nameKey = normalizeCharacterKey(decodeURIComponent(claimMatch[1]))
+    const existing = await env.DB.prepare('SELECT * FROM tracked_characters WHERE name_key = ?')
+      .bind(nameKey)
+      .first()
+    if (!existing) return json({ error: 'Personaje del Tracker no encontrado.' }, 404)
+
+    if (existing.owner_user_id !== user.id && user.role !== 'admin') {
+      return json({ error: 'No tenés permiso para desvincular este personaje.' }, 403)
+    }
+
+    await env.DB.prepare("UPDATE tracked_characters SET owner_user_id = '' WHERE name_key = ?")
+      .bind(nameKey)
+      .run()
+
+    return json({ ok: true })
+  }
+
+  // ---------- GALERÍA OFICIAL (ADMIN RESERVED) ----------
+  if (path === '/api/gallery' && method === 'GET') {
+    const album = (url.searchParams.get('album') || '').trim()
+    const { results } = await env.DB.prepare(
+      'SELECT * FROM gallery_items ORDER BY event_date DESC, created_at DESC',
+    ).all()
+    const items = results || []
+    const albums = [...new Set(items.map((i) => i.album_name))].sort()
+    const filtered = album && album !== 'all' ? items.filter((i) => i.album_name === album) : items
+    return jsonCached(request, { items: filtered, albums }, { maxAge: 180, swr: 900 })
+  }
+
+  if (path === '/api/gallery' && method === 'POST') {
+    const user = await getAuthUser(request, env.DB)
+    if (!user || user.role !== 'admin') {
+      return json({ error: 'La Galería oficial es exclusiva para administradores de la guild.' }, 403)
+    }
+
+    const body = await readJson(request)
+    if (!body) return json({ error: 'Datos inválidos.' }, 400)
+
+    const title = String(body.title || '').trim()
+    const imageUrl = sanitizeUrl(body.image_url)
+    if (title.length < 2 || !imageUrl) {
+      return json({ error: 'Ingresá un título y subí una imagen válida.' }, 400)
+    }
+
+    const id = `gal-${crypto.randomUUID()}`
+    await env.DB.prepare(
+      `INSERT INTO gallery_items
+       (id, album_name, title, description, image_url, photographer, event_date, uploaded_by)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+      .bind(
+        id,
+        String(body.album_name || 'Campaña').trim().slice(0, 60),
+        title.slice(0, 100),
+        String(body.description || '').trim().slice(0, 400),
+        imageUrl,
+        String(body.photographer || user.main_character_name || 'Oficial Starbomb')
+          .trim()
+          .slice(0, 60),
+        String(body.event_date || new Date().toISOString().slice(0, 10)).slice(0, 20),
+        user.id,
+      )
+      .run()
+
+    const created = await env.DB.prepare('SELECT * FROM gallery_items WHERE id = ?').bind(id).first()
+    return json({ item: created }, 201)
+  }
+
+  const galleryMatch = path.match(/^\/api\/gallery\/([^/]+)$/)
+  if (galleryMatch && method === 'DELETE') {
+    const user = await getAuthUser(request, env.DB)
+    if (!user || user.role !== 'admin') {
+      return json({ error: 'Solo los administradores pueden eliminar fotos de la Galería.' }, 403)
+    }
+    const id = decodeURIComponent(galleryMatch[1])
+    await env.DB.prepare('DELETE FROM gallery_items WHERE id = ?').bind(id).run()
+    return json({ ok: true })
+  }
+
+  // ---------- ADDONS RECOMENDADOS (CURSEFORGE + REVISIÓN PENDING) ----------
+  if (path === '/api/addons' && method === 'GET') {
+    const user = await getAuthUser(request, env.DB)
+    const { results: approved } = await env.DB.prepare(
+      "SELECT * FROM addons WHERE status = 'approved' ORDER BY sort_order ASC, name ASC",
+    ).all()
+
+    let pendingAddons = []
+    if (user?.role === 'admin') {
+      const { results: allPending } = await env.DB.prepare(
+        "SELECT * FROM addons WHERE status = 'pending' ORDER BY created_at DESC",
+      ).all()
+      pendingAddons = allPending || []
+    } else if (user?.role === 'member') {
+      const { results: ownPending } = await env.DB.prepare(
+        "SELECT * FROM addons WHERE status = 'pending' AND submitted_by = ? ORDER BY created_at DESC",
+      )
+        .bind(user.id)
+        .all()
+      pendingAddons = ownPending || []
+    }
+
+    return jsonCached(
+      request,
+      { addons: approved || [], pendingAddons },
+      { maxAge: 180, swr: 900, isPrivate: true },
+    )
+  }
+
+  if (path === '/api/addons' && method === 'POST') {
+    const user = await getAuthUser(request, env.DB)
+    if (!user) return json({ error: 'Iniciá sesión para sugerir o agregar Addons.' }, 401)
+    if (!canWriteBooks(user)) {
+      return json(
+        { error: 'Solo los miembros habilitados de Starbomb pueden sugerir Addons.' },
+        403,
+      )
+    }
+    const body = await readJson(request)
+    if (!body) return json({ error: 'Datos inválidos.' }, 400)
+
+    const name = String(body.name || '').trim()
+    const description = String(body.description || '').trim()
+    const curseforgeUrl = String(body.curseforge_url || '').trim()
+
+    if (name.length < 2 || description.length < 5 || !isValidCurseForgeUrl(curseforgeUrl)) {
+      return json({ error: 'Completá nombre, descripción y link válido a CurseForge.' }, 400)
+    }
+
+    const priority = VALID_PRIORITIES.has(body.priority) ? body.priority : 'recomendado'
+    const id = `addon-${crypto.randomUUID()}`
+    const manualIcon = sanitizeUrl(body.icon_url)
+    const iconUrl = manualIcon || (await fetchCurseForgeIcon(curseforgeUrl))
+    const status = user.role === 'admin' ? 'approved' : 'pending'
+    const submittedByName =
+      user.main_character_name || (user.role === 'admin' ? 'Oficial Starbomb' : 'Miembro Starbomb')
+
+    await env.DB.prepare(
+      `INSERT INTO addons
+       (id, name, category, priority, description, curseforge_url, icon_url, sort_order, status, submitted_by, submitted_by_name)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+      .bind(
+        id,
+        name.slice(0, 80),
+        String(body.category || 'Mapas y Navegación').trim().slice(0, 40),
+        priority,
+        description.slice(0, 320),
+        curseforgeUrl,
+        iconUrl,
+        Number.parseInt(body.sort_order || '20', 10) || 20,
+        status,
+        user.id,
+        submittedByName.slice(0, 60),
+      )
+      .run()
+
+    const created = await env.DB.prepare('SELECT * FROM addons WHERE id = ?').bind(id).first()
+    return json({ addon: created, pending: status === 'pending' }, 201)
+  }
+
+  const addonMatch = path.match(/^\/api\/addons\/([^/]+)$/)
+  if (addonMatch && method === 'PATCH') {
+    const user = await getAuthUser(request, env.DB)
+    if (!user || user.role !== 'admin') {
+      return json(
+        { error: 'Solo los administradores pueden revisar, recategorizar o aprobar Addons.' },
+        403,
+      )
+    }
+    const id = decodeURIComponent(addonMatch[1])
+    const existing = await env.DB.prepare('SELECT * FROM addons WHERE id = ?').bind(id).first()
+    if (!existing) return json({ error: 'Addon no encontrado.' }, 404)
+
+    const body = await readJson(request)
+    if (!body) return json({ error: 'Datos inválidos.' }, 400)
+
+    const nextName =
+      body.name !== undefined ? String(body.name).trim().slice(0, 80) || existing.name : existing.name
+    const nextCategory =
+      body.category !== undefined
+        ? String(body.category).trim().slice(0, 40) || existing.category
+        : existing.category
+    const nextPriority =
+      body.priority !== undefined && VALID_PRIORITIES.has(body.priority)
+        ? body.priority
+        : existing.priority
+    const nextDescription =
+      body.description !== undefined
+        ? String(body.description).trim().slice(0, 320) || existing.description
+        : existing.description
+    const nextUrl =
+      body.curseforge_url !== undefined && isValidCurseForgeUrl(body.curseforge_url)
+        ? String(body.curseforge_url).trim()
+        : existing.curseforge_url
+    const nextStatus =
+      body.status === 'approved' || body.status === 'pending' ? body.status : existing.status
+    const nextSortOrder =
+      body.sort_order !== undefined
+        ? Number.parseInt(String(body.sort_order), 10) || existing.sort_order
+        : existing.sort_order
+
+    let nextIcon = existing.icon_url
+    if (body.icon_url !== undefined) {
+      const manual = sanitizeUrl(body.icon_url)
+      nextIcon = manual || (await fetchCurseForgeIcon(nextUrl))
+    } else if (nextUrl !== existing.curseforge_url && !nextIcon) {
+      nextIcon = await fetchCurseForgeIcon(nextUrl)
+    }
+
+    await env.DB.prepare(
+      `UPDATE addons
+       SET name = ?, category = ?, priority = ?, description = ?, curseforge_url = ?, icon_url = ?, sort_order = ?, status = ?
+       WHERE id = ?`,
+    )
+      .bind(
+        nextName,
+        nextCategory,
+        nextPriority,
+        nextDescription,
+        nextUrl,
+        nextIcon,
+        nextSortOrder,
+        nextStatus,
+        id,
+      )
+      .run()
+
+    const updated = await env.DB.prepare('SELECT * FROM addons WHERE id = ?').bind(id).first()
+    return json({ addon: updated })
+  }
+
+  if (addonMatch && method === 'DELETE') {
+    const user = await getAuthUser(request, env.DB)
+    if (!user) return json({ error: 'Iniciá sesión.' }, 401)
+    const id = decodeURIComponent(addonMatch[1])
+    const existing = await env.DB.prepare('SELECT * FROM addons WHERE id = ?').bind(id).first()
+    if (!existing) return json({ error: 'Addon no encontrado.' }, 404)
+
+    const isOwnerPending =
+      user.role === 'member' && existing.status === 'pending' && existing.submitted_by === user.id
+    if (user.role !== 'admin' && !isOwnerPending) {
+      return json({ error: 'Solo los administradores pueden eliminar Addons publicados.' }, 403)
+    }
+    await env.DB.prepare('DELETE FROM addons WHERE id = ?').bind(id).run()
+    return json({ ok: true })
+  }
+
+  // ---------- PROFESIONES & PRECIOS SUBASTA (WOW FOREVER EU-RP ALIANZA) ----------
+  if (path === '/api/professions/prices' && method === 'GET') {
+    const blizzardConfigured = isBlizzardConfigured(env)
+    const rulesetLabel = `${(env.BLIZZARD_REGION || 'eu').toUpperCase()}-${(env.BLIZZARD_RULESET || 'rp').toUpperCase()}`
+
+    let rows = []
+    try {
+      const res = await env.DB.prepare(
+        'SELECT item_id, price_copper, source, updated_at FROM ah_prices',
+      ).all()
+      rows = res.results || []
+    } catch {
+      await env.DB.prepare(
+        `CREATE TABLE IF NOT EXISTS ah_prices (
+          item_id INTEGER PRIMARY KEY,
+          price_copper INTEGER NOT NULL,
+          source TEXT NOT NULL DEFAULT 'baseline',
+          updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+        )`,
+      ).run()
+    }
+
+    const lastSyncRow = await env.DB.prepare(
+      "SELECT value FROM guild_meta WHERE key = 'last_ah_sync'",
+    ).first()
+    const sourceLabelRow = await env.DB.prepare(
+      "SELECT value FROM guild_meta WHERE key = 'ah_source_label'",
+    ).first()
+    const lastSync = lastSyncRow?.value || null
+
+    if (blizzardConfigured) {
+      const stale = !lastSync || Date.now() - new Date(lastSync).getTime() > AH_SYNC_INTERVAL_MS
+      if (stale) {
+        ctx.waitUntil(
+          syncBlizzardAhPrices(env).catch((err) => {
+            console.error(JSON.stringify({ event: 'blizzard_ah_sync_error', error: String(err) }))
+          }),
+        )
+      }
+    }
+
+    const prices = {}
+    const sources = {}
+    const updatedAtMap = {}
+    for (const row of rows) {
+      prices[row.item_id] = Number(row.price_copper)
+      sources[row.item_id] = row.source || 'guild'
+      updatedAtMap[row.item_id] = row.updated_at
+    }
+
+    return jsonCached(
+      request,
+      {
+        prices,
+        sources,
+        updatedAtMap,
+        lastSync,
+        sourceLabel:
+          sourceLabelRow?.value ||
+          (rows.length > 0
+            ? `Precios compartidos de hermandad · ${rulesetLabel}`
+            : `Precios base calibrados · ${rulesetLabel}`),
+        blizzardConfigured,
+        region: rulesetLabel,
+      },
+      { maxAge: 300, swr: 1500 },
+    )
+  }
+
+  if (path === '/api/professions/prices' && method === 'POST') {
+    const user = await getAuthUser(request, env.DB)
+    if (!user) return json({ error: 'Iniciá sesión para actualizar precios de subasta.' }, 401)
+    if (!canWriteBooks(user)) {
+      return json(
+        { error: 'Solo los miembros habilitados de Starbomb pueden actualizar precios de subasta.' },
+        403,
+      )
+    }
+
+    const body = await readJson(request)
+    if (!body) return json({ error: 'Datos inválidos.' }, 400)
+
+    await env.DB.prepare(
+      `CREATE TABLE IF NOT EXISTS ah_prices (
+        item_id INTEGER PRIMARY KEY,
+        price_copper INTEGER NOT NULL,
+        source TEXT NOT NULL DEFAULT 'baseline',
+        updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+      )`,
+    ).run()
+
+    const updatesMap = new Map()
+
+    if (body.prices && typeof body.prices === 'object') {
+      for (const [rawId, rawVal] of Object.entries(body.prices)) {
+        const itemId = Number(rawId)
+        const meta = REAGENTS[itemId]
+        if (!meta || meta.vendor) continue
+        const copper = parseCopperValue(rawVal)
+        if (copper > 0 && copper <= 99999999) {
+          updatesMap.set(itemId, copper)
+        }
+      }
+    }
+
+    if (typeof body.bulkText === 'string' && body.bulkText.trim()) {
+      for (const entry of parseBulkPriceText(body.bulkText)) {
+        updatesMap.set(entry.itemId, entry.priceCopper)
+      }
+    }
+
+    if (updatesMap.size === 0) {
+      return json(
+        { error: 'No se detectaron precios válidos. Usá formatos como "Flor de paz; 2p 50c" o valores en cobre.' },
+        400,
+      )
+    }
+
+    const updatedAt = new Date().toISOString()
+    const statements = []
+    for (const [itemId, priceCopper] of updatesMap.entries()) {
+      statements.push(
+        env.DB.prepare(
+          `INSERT INTO ah_prices (item_id, price_copper, source, updated_at)
+           VALUES (?, ?, 'guild', ?)
+           ON CONFLICT(item_id) DO UPDATE SET
+             price_copper = excluded.price_copper,
+             source = 'guild',
+             updated_at = excluded.updated_at`,
+        ).bind(itemId, priceCopper, updatedAt),
+      )
+    }
+
+    const rulesetLabel = `${(env.BLIZZARD_REGION || 'eu').toUpperCase()}-${(env.BLIZZARD_RULESET || 'rp').toUpperCase()}`
+    statements.push(
+      env.DB.prepare("INSERT OR REPLACE INTO guild_meta (key, value) VALUES ('last_ah_sync', ?)").bind(
+        updatedAt,
+      ),
+      env.DB.prepare(
+        "INSERT OR REPLACE INTO guild_meta (key, value) VALUES ('ah_source_label', ?)",
+      ).bind(`Subasta ${rulesetLabel} · Actualizado por la hermandad`),
+    )
+
+    await env.DB.batch(statements)
+    return json({ ok: true, updatedCount: updatesMap.size, updatedAt })
+  }
+
+  if (path === '/api/professions/prices/sync' && method === 'POST') {
+    const user = await getAuthUser(request, env.DB)
+    if (!user || user.role !== 'admin') {
+      return json(
+        { error: 'Solo los administradores pueden sincronizar la Subasta desde la API de Blizzard.' },
+        403,
+      )
+    }
+    try {
+      const result = await syncBlizzardAhPrices(env, { force: true })
+      return json(result)
+    } catch (err) {
+      console.error(JSON.stringify({ event: 'blizzard_manual_sync_failed', error: String(err) }))
+      return json(
+        { error: err.message || 'No se pudo sincronizar con la API de Blizzard EU-RP.' },
+        502,
+      )
+    }
+  }
+
+  // ---------- ADMIN: GESTIÓN DE MIEMBROS (SIN EXPONER MAILS) ----------
+  if (path === '/api/admin/users' && method === 'GET') {
+    const user = await getAuthUser(request, env.DB)
+    if (!user || user.role !== 'admin') {
+      return json({ error: 'Solo los administradores pueden ver y gestionar cuentas.' }, 403)
+    }
+    const { results } = await env.DB.prepare(
+      `SELECT u.id,
+         COALESCE(NULLIF(u.main_character_name, ''), 'Sin personaje declarado') as username,
+         u.main_character_name, u.role, u.created_at,
+         (SELECT COUNT(*) FROM characters c WHERE c.user_id = u.id) as character_count,
+         (SELECT GROUP_CONCAT(c.name, ', ') FROM characters c WHERE c.user_id = u.id) as character_names
+       FROM users u
+       ORDER BY
+         CASE u.role WHEN 'pending' THEN 0 WHEN 'member' THEN 1 ELSE 2 END,
+         u.created_at DESC`,
+    ).all()
+    return json({ users: results || [] })
+  }
+
+  const adminUserMatch = path.match(/^\/api\/admin\/users\/([^/]+)$/)
+  if (adminUserMatch && method === 'PATCH') {
+    const user = await getAuthUser(request, env.DB)
+    if (!user || user.role !== 'admin') {
+      return json({ error: 'Solo los administradores pueden cambiar roles.' }, 403)
+    }
+    const targetId = decodeURIComponent(adminUserMatch[1])
+    const body = await readJson(request)
+    const nextRole = String(body?.role || '')
+    if (!VALID_ROLES.has(nextRole)) {
+      return json({ error: 'Rol inválido. Usá pending, member o admin.' }, 400)
+    }
+    if (targetId === user.id && nextRole !== 'admin') {
+      return json({ error: 'No podés quitarte tu propio rol de administrador.' }, 400)
+    }
+
+    const target = await env.DB.prepare('SELECT id FROM users WHERE id = ?').bind(targetId).first()
+    if (!target) return json({ error: 'Cuenta no encontrada.' }, 404)
+
+    await env.DB.prepare('UPDATE users SET role = ? WHERE id = ?').bind(nextRole, targetId).run()
+    const updated = await env.DB.prepare(
+      `SELECT u.id,
+         COALESCE(NULLIF(u.main_character_name, ''), 'Sin personaje declarado') as username,
+         u.main_character_name, u.role, u.created_at,
+         (SELECT COUNT(*) FROM characters c WHERE c.user_id = u.id) as character_count,
+         (SELECT GROUP_CONCAT(c.name, ', ') FROM characters c WHERE c.user_id = u.id) as character_names
+       FROM users u WHERE u.id = ?`,
+    )
+      .bind(targetId)
+      .first()
+    return json({ user: updated })
+  }
+
+  if (adminUserMatch && method === 'DELETE') {
+    const user = await getAuthUser(request, env.DB)
+    if (!user || user.role !== 'admin') {
+      return json({ error: 'Solo los administradores pueden eliminar cuentas.' }, 403)
+    }
+    const targetId = decodeURIComponent(adminUserMatch[1])
+    if (targetId === user.id) {
+      return json({ error: 'No podés eliminar tu propia cuenta.' }, 400)
+    }
+    // Elimina en cascada capítulos, personajes/libros, sesiones y vínculos del tracker para no dejar libros huérfanos
+    await env.DB.prepare(
+      'DELETE FROM book_chapters WHERE character_id IN (SELECT id FROM characters WHERE user_id = ?)',
+    )
+      .bind(targetId)
+      .run()
+    await env.DB.prepare('DELETE FROM characters WHERE user_id = ?').bind(targetId).run()
+    await env.DB.prepare("UPDATE tracked_characters SET owner_user_id = '' WHERE owner_user_id = ?")
+      .bind(targetId)
+      .run()
+    await env.DB.prepare('DELETE FROM sessions WHERE user_id = ?').bind(targetId).run()
+    await env.DB.prepare('DELETE FROM users WHERE id = ?').bind(targetId).run()
+    return json({ ok: true })
+  }
+
+  return json({ error: 'Ruta de API no encontrada.' }, 404)
+}
+
+export default {
+  async fetch(request, env, ctx) {
+    const url = new URL(request.url)
+    if (url.pathname.startsWith('/api/')) {
+      try {
+        return await handleApi(request, env, ctx)
+      } catch (err) {
+        console.error(
+          JSON.stringify({
+            event: 'api_unhandled_error',
+            path: url.pathname,
+            method: request.method,
+            error: err?.message || String(err),
+          }),
+        )
+        return json({ error: 'Error interno del servidor.' }, 500)
+      }
+    }
+    if (env.ASSETS) {
+      return env.ASSETS.fetch(request)
+    }
+    return new Response('Not found', { status: 404 })
+  },
+
+  async scheduled(controller, env, ctx) {
+    ctx.waitUntil(
+      (async () => {
+        await ensureDatabaseReady(env.DB)
+
+        if (isDiscordConfigured(env)) {
+          try {
+            const result = await syncDiscordChannelReadOnly(env)
+            console.log(
+              JSON.stringify({
+                event: 'discord_cron_sync',
+                cron: controller.cron,
+                count: result.count,
+                channelName: result.channelName,
+              }),
+            )
+          } catch (err) {
+            console.error(
+              JSON.stringify({
+                event: 'discord_cron_sync_error',
+                cron: controller.cron,
+                error: err?.message || String(err),
+              }),
+            )
+          }
+        }
+
+        if (isBlizzardConfigured(env)) {
+          try {
+            const lastAhRow = await env.DB.prepare(
+              "SELECT value FROM guild_meta WHERE key = 'last_ah_sync'",
+            ).first()
+            const lastGuildRow = await env.DB.prepare(
+              "SELECT value FROM guild_meta WHERE key = 'last_guild_sync'",
+            ).first()
+
+            const lastAhSync = lastAhRow?.value || null
+            const lastGuildSync = lastGuildRow?.value || null
+            const ahStale =
+              !lastAhSync || Date.now() - new Date(lastAhSync).getTime() > AH_SYNC_INTERVAL_MS
+            const guildStale =
+              !lastGuildSync || Date.now() - new Date(lastGuildSync).getTime() > AH_SYNC_INTERVAL_MS
+
+            // Alterna AH y Roster en ticks distintos de 5 min para mantener CPU y subrequests holgados
+            if (ahStale) {
+              const ahResult = await syncBlizzardAhPrices(env)
+              console.log(
+                JSON.stringify({
+                  event: 'blizzard_ah_cron_sync',
+                  cron: controller.cron,
+                  updatedCount: ahResult.updatedCount,
+                  ruleset: ahResult.ruleset,
+                }),
+              )
+            } else if (guildStale) {
+              const guildResult = await syncBlizzardGuildRoster(env)
+              await syncAndLoadGuildAchievements(env.DB, { publishChronicles: true }).catch(() => {})
+              console.log(
+                JSON.stringify({
+                  event: 'blizzard_guild_cron_sync',
+                  cron: controller.cron,
+                  membersCount: guildResult.membersCount,
+                  professionsFetched: guildResult.professionsFetched,
+                  avatarsFetched: guildResult.avatarsFetched,
+                }),
+              )
+            }
+          } catch (err) {
+            console.error(
+              JSON.stringify({
+                event: 'blizzard_cron_sync_error',
+                cron: controller.cron,
+                error: err?.message || String(err),
+              }),
+            )
+          }
+        }
+      })(),
+    )
+  },
+}

@@ -1,0 +1,7 @@
+User-agent: *
+Allow: /
+Disallow: /api/
+Disallow: /mi-cuenta
+Disallow: /acceso
+
+Agentmap: https://starbomb-guild.rolplay.workers.dev/.well-known/ard.json

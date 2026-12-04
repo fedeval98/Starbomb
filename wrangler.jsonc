@@ -1,0 +1,42 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "account_id": "e41102e11f42959a1def2887ecd53e9d",
+  "name": "starbomb-guild",
+  "main": "./server/index.js",
+  "compatibility_date": "2026-11-30",
+  "upload_source_maps": true,
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  },
+  "assets": {
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*"]
+  },
+  "triggers": {
+    "crons": ["*/5 * * * *"]
+  },
+  "vars": {
+    "MAX_CHARACTERS_PER_ACCOUNT": "10",
+    "DISCORD_CHANNEL_NAME": "#cronicas-rol",
+    "BLIZZARD_REGION": "eu",
+    "BLIZZARD_RULESET": "rp",
+    "BLIZZARD_GUILD_SLUG": "starbomb"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "starbomb-db",
+      "database_id": "7c5ea475-a4cc-4e43-921b-bff57a2cbc16",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "MEDIA",
+      "bucket_name": "starbomb-media"
+    }
+  ]
+}

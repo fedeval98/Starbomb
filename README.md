@@ -1,69 +1,71 @@
-# Starbomb
+# Starbomb Guild — Web de Rol en Azeroth
 
-This template should help get you started developing with Vue 3 in Vite.
+Portal full-stack para la guild de rol **Starbomb Guild**, construido con **Vue 3 + Pinia + Tailwind CSS** y arquitectura **100% Cloudflare** (**Workers + Static Assets + D1 + R2**).
 
-## Recommended IDE Setup
+## Funcionalidades
 
-[VS Code](https://code.visualstudio.com/) + [Vue (Official)](https://marketplace.visualstudio.com/items?itemName=Vue.volar) (and disable Vetur).
+- **Cuentas y Alters (hasta 10 personajes por cuenta)**: cada miembro crea su personaje principal y hasta 10 alters en total.
+- **Libros de Personaje con Selector de Skin**: 5 encuadernaciones temáticas (*Pergamino Real*, *Grimorio Arcano*, *Edición Starbomb*, *Tomo Sombrío* y *Cuaderno del Bosque*), capítulos con editor y subida de capturas personales a **Cloudflare R2**.
+- **Log Visual vinculado a Discord (Solo Lectura)**: el Worker lee el historial de un canal de Discord mediante Bot con permisos mínimos (`View Channel` + `Read Message History`), lo guarda en **Cloudflare D1** y lo muestra con filtros por jugador/personaje, categoría y búsqueda.
+- **Galería Oficial (Reservada a Admins)**: álbumes grupales de campaña con visor Lightbox, subida exclusiva para oficiales (`role = 'admin'`) almacenada en **Cloudflare R2**.
+- **Addons Recomendados**: catálogo con descripción breve, prioridad y enlaces directos a **CurseForge**, administrable por oficiales.
 
-## Recommended Browser Setup
+---
 
-- Chromium-based browsers (Chrome, Edge, Brave, etc.):
-  - [Vue.js devtools](https://chromewebstore.google.com/detail/vuejs-devtools/nhdogjmejiglipccpnnnanhbledajbpd)
-  - [Turn on Custom Object Formatter in Chrome DevTools](http://bit.ly/object-formatters)
-- Firefox:
-  - [Vue.js devtools](https://addons.mozilla.org/en-US/firefox/addon/vue-js-devtools/)
-  - [Turn on Custom Object Formatter in Firefox DevTools](https://fxdx.dev/firefox-devtools-custom-object-formatters/)
-
-## Customize configuration
-
-See [Vite Configuration Reference](https://vite.dev/config/).
-
-## Project Setup
+## Desarrollo local
 
 ```sh
-npm install
-```
-
-### Compile and Hot-Reload for Development
-
-```sh
+npm install --legacy-peer-deps
 npm run dev
 ```
 
-### Compile and Minify for Production
+`npm run dev` levanta **Vue 3 + Cloudflare Worker + D1 local + R2 local** integrados automáticamente. Al primer request, la base local se inicializa y carga datos de demostración:
 
-```sh
-npm run build
-```
+- **Cuenta Admin (Oficial)**: `admin@starbomb.guild` / `starbomb-admin`
+- **Cuenta Miembro**: `kaelen@starbomb.guild` / `starbomb-rol`
 
-### Run Unit Tests with [Vitest](https://vitest.dev/)
+### Conectar Discord en local (opcional)
 
-```sh
-npm run test:unit
-```
+1. Copiá `.dev.vars.example` a `.dev.vars`.
+2. Cargá tu `DISCORD_BOT_TOKEN` y `DISCORD_CHANNEL_ID` (el bot solo necesita permisos de lectura).
+3. Iniciá sesión como Admin y presioná **Sincronizar Discord** en `/cronicas`.
 
-### Run End-to-End Tests with [Playwright](https://playwright.dev)
+---
 
-```sh
-# Install browsers for the first run
-npx playwright install
+## Despliegue en Cloudflare (Capa Gratuita)
 
-# When testing on CI, must build the project first
-npm run build
+Este repositorio ya está fijado a la cuenta `e41102e11f42959a1def2887ecd53e9d` en `wrangler.jsonc`.
 
-# Runs the end-to-end tests
-npm run test:e2e
-# Runs the tests only on Chromium
-npm run test:e2e -- --project=chromium
-# Runs the tests of a specific file
-npm run test:e2e -- tests/example.spec.ts
-# Runs the tests in debug mode
-npm run test:e2e -- --debug
-```
-
-### Lint with [ESLint](https://eslint.org/)
-
-```sh
-npm run lint
-```
+1. Creá y vinculá un perfil de Wrangler solo para esta carpeta (así no pisás otra cuenta personal de Cloudflare):
+   ```sh
+   npx wrangler auth create starbomb
+   npx wrangler auth activate starbomb
+   npx wrangler whoami
+   ```
+2. Creá la base **Cloudflare D1** y pegá el `database_id` generado en `wrangler.jsonc`:
+   ```sh
+   npx wrangler d1 create starbomb-db
+   ```
+3. Creá el bucket **Cloudflare R2** para fotos:
+   ```sh
+   npx wrangler r2 bucket create starbomb-media
+   ```
+4. Aplicá la migración SQL en producción:
+   ```sh
+   npm run db:migrate:remote
+   ```
+5. Configurá los secrets de **Google OAuth** (para login rápido en 1 clic) y de **Discord** (solo lectura):
+   - En [Google Cloud Console → Credentials](https://console.cloud.google.com/apis/credentials), creá un **OAuth Client ID (Web application)** con esta Redirect URI autorizada:
+     `https://starbomb-guild.rolplay.workers.dev/api/auth/google/callback`
+   - Cargá los secrets en Cloudflare:
+     ```sh
+     npx wrangler secret put GOOGLE_CLIENT_ID
+     npx wrangler secret put GOOGLE_CLIENT_SECRET
+     npx wrangler secret put ADMIN_EMAILS
+     npx wrangler secret put DISCORD_BOT_TOKEN
+     npx wrangler secret put DISCORD_CHANNEL_ID
+     ```
+6. Desplegá:
+   ```sh
+   npm run deploy
+   ```

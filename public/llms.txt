@@ -1,0 +1,29 @@
+# Starbomb Guild
+
+> Portal oficial de la hermandad de rol Alianza **Starbomb** en World of Warcraft: Forever (EU-RP). Reúne el roster en vivo desde Blizzard API, fichas individuales de armería y árboles de talentos 4×7, guías optimizadas de profesiones 1–300 con precios de subasta EU-RP, salón de logros por cuenta, biblioteca de grimorios de rol, crónicas automáticas y pack curado de addons.
+
+## Secciones principales
+
+- [Portada y Crónicas destacadas](https://starbomb-guild.rolplay.workers.dev/): Presentación de la hermandad, lector de grimorios destacados y registro reciente de actividad.
+- [Miembros y Armería de Hermandad](https://starbomb-guild.rolplay.workers.dev/miembros): Roster completo de Starbomb con roles (Tanque, Sanador, DPS), niveles, profesiones, equipo destacado y acceso directo a la ficha de cada personaje.
+- [Guías de Profesiones 1–300](https://starbomb-guild.rolplay.workers.dev/profesiones): Optimizador de rutas 1–300 con precios de subasta EU-RP, saltos de rango con instructores de la Alianza (enlazados a Wowhead Forever) y modo Cocina Solo Pesca.
+- [Salón de Logros y Proezas](https://starbomb-guild.rolplay.workers.dev/logros): Progreso de logros acumulados por cuenta de miembro y Proezas de Fuerza de la hermandad.
+- [Biblioteca de Grimorios](https://starbomb-guild.rolplay.workers.dev/biblioteca): Libros e historias de rol escritas por los miembros de Starbomb con 5 encuadernaciones temáticas.
+- [Crónicas de Hermandad](https://starbomb-guild.rolplay.workers.dev/cronicas): Registro cronológico de subidas de nivel, avances de profesiones, mejoras de equipo y eventos de rol.
+- [Galería Oficial](https://starbomb-guild.rolplay.workers.dev/galeria): Capturas curadas de eventos, expediciones y encuentros de la hermandad.
+- [Pack de Addons](https://starbomb-guild.rolplay.workers.dev/addons): Addons recomendados y obligatorios para jugar y rolear en WoW Forever EU-RP.
+
+## API pública (solo lectura, JSON)
+
+- [Roster y Miembros](https://starbomb-guild.rolplay.workers.dev/api/members): Listado JSON de miembros, personajes vinculados, roles, profesiones y resumen de equipo.
+- [Ficha individual de personaje](https://starbomb-guild.rolplay.workers.dev/api/characters/comandante%20luzestelar): Ejemplo de ficha completa en vivo (equipo, estadísticas, talentos, profesiones y crónicas). Sustituir el segmento final por el nombre del personaje.
+- [Biblioteca de Grimorios](https://starbomb-guild.rolplay.workers.dev/api/books): Libros publicados por los miembros de la hermandad.
+- [Crónicas recientes](https://starbomb-guild.rolplay.workers.dev/api/discord-logs): Historial de actividad y eventos de la hermandad.
+- [Logros de Hermandad](https://starbomb-guild.rolplay.workers.dev/api/achievements): Ranking y desbloqueos de logros por cuenta.
+- [Addons recomendados](https://starbomb-guild.rolplay.workers.dev/api/addons): Catálogo aprobado de addons de Starbomb.
+
+## Descubrimiento para agentes (ARD / AI Catalog)
+
+- [ARD Manifest (canónico)](https://starbomb-guild.rolplay.workers.dev/.well-known/ard.json): Manifiesto Agentic Resource Discovery (ARD v0.91).
+- [AI Catalog Manifest](https://starbomb-guild.rolplay.workers.dev/.well-known/ai-catalog.json): Manifiesto compatible AI Catalog 1.0.
+- [Agent Card](https://starbomb-guild.rolplay.workers.dev/.well-known/agent-card.json): Tarjeta de capacidades públicas de solo lectura de Starbomb Guild.

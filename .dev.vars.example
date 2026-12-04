@@ -1,0 +1,17 @@
+# Copia este archivo a `.dev.vars` para probar integraciones reales en local.
+# En producción, configurá estos secretos con `npx wrangler secret put <NOMBRE>`.
+
+# Google OAuth 2.0 (Login rápido sin mail/contraseña)
+# Redirect URI autorizada en Google Cloud Console:
+#   Producción: https://starbomb-guild.rolplay.workers.dev/api/auth/google/callback
+#   Local:      http://localhost:5173/api/auth/google/callback
+GOOGLE_CLIENT_ID=
+GOOGLE_CLIENT_SECRET=
+
+# Opcional: correos de Google (separados por coma) que reciben rol 'admin' automáticamente al ingresar
+ADMIN_EMAILS=
+
+# Blizzard Battle.net API (opcional: para sincronizar en vivo precios de Subasta WoW Forever EU-RP Alianza)
+# Crear cliente gratuito en https://develop.battle.net/
+BLIZZARD_CLIENT_ID=
+BLIZZARD_CLIENT_SECRET=
