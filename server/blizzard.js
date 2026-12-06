@@ -337,12 +337,22 @@ function mapBlizzardProfession(entry, updatedAt) {
   const tiers = Array.isArray(entry?.tiers) ? entry.tiers : []
   let bestSkill = 0
   let bestMax = 0
+  const recipeMap = new Map()
   for (const t of tiers) {
     const sp = Number(t?.skill_points || 0)
     const mp = Number(t?.max_skill_points || 0)
     if (sp >= bestSkill) {
       bestSkill = sp
       bestMax = Math.max(mp, sp)
+    }
+    if (Array.isArray(t?.known_recipes)) {
+      for (const r of t.known_recipes) {
+        const rid = Number(r?.id || 0)
+        const rname = String(r?.name || '').trim()
+        if (rid > 0 && rname && !recipeMap.has(rid)) {
+          recipeMap.set(rid, { id: rid, name: rname })
+        }
+      }
     }
   }
   if (bestSkill <= 0 && entry?.skill_points) {
@@ -351,6 +361,8 @@ function mapBlizzardProfession(entry, updatedAt) {
   }
   if (bestSkill <= 0) return null
 
+  const recipes = [...recipeMap.values()]
+
   return {
     id: meta.id,
     name: meta.name,
@@ -358,6 +370,8 @@ function mapBlizzardProfession(entry, updatedAt) {
     skill: bestSkill,
     maxSkill: bestMax || (bestSkill <= 75 ? 75 : bestSkill <= 150 ? 150 : bestSkill <= 225 ? 225 : 300),
     lastGain: 0,
+    recipeCount: recipes.length,
+    recipes,
     updatedAt,
   }
 }
@@ -1689,4 +1703,139 @@ export function parseBulkPriceText(rawText) {
     }
   }
   return updates
+}
+
+/**
+ * Consulta las profesiones y sus `known_recipes` en vivo desde Blizzard API (WoW Forever)
+ * para un personaje puntual cuando todavía no tiene sus recetas cacheadas en D1.
+ */
+export async function fetchCharacterProfessionsRecipes(env, slug) {
+  if (!isBlizzardConfigured(env) || !slug) return null
+  const token = await getBlizzardAccessToken(env)
+  if (!token) return null
+
+  const region = String(env.BLIZZARD_REGION || 'eu').trim().toLowerCase()
+  const apiBase = `https://${region}.api.blizzard.com`
+  const namespace = `profile-forever-${region}`
+  const res = await fetchBlizzardJson(
+    `${apiBase}/profile/wow/character/${encodeURIComponent(slug)}/professions?namespace=${namespace}`,
+    token,
+  )
+  if (!res.ok || !res.data) return null
+
+  const syncedAt = new Date().toISOString()
+  const allEntries = [
+    ...(Array.isArray(res.data.primaries) ? res.data.primaries : []),
+    ...(Array.isArray(res.data.secondaries) ? res.data.secondaries : []),
+  ]
+  const profMap = {}
+  for (const entry of allEntries) {
+    const mapped = mapBlizzardProfession(entry, syncedAt)
+    if (mapped) profMap[mapped.id] = mapped
+  }
+  return profMap
+}
+
+/**
+ * Resuelve en español (`es_ES`) el nombre, ítem crafteado y materiales exactos de una lista de recetas
+ * usando caché permanente en la tabla D1 `recipe_catalog` + Blizzard static-forever-eu para las faltantes.
+ */
+export async function resolveRecipeCatalogEs(env, db, rawRecipes = []) {
+  const list = Array.isArray(rawRecipes) ? rawRecipes : []
+  if (list.length === 0) return []
+
+  const ids = [...new Set(list.map((r) => Number(r?.id || 0)).filter((id) => id > 0))]
+  const cachedById = new Map()
+
+  // Leer caché en lotes de 80 (límite de parámetros SQLite/D1)
+  for (let i = 0; i < ids.length; i += 80) {
+    const chunk = ids.slice(i, i + 80)
+    const placeholders = chunk.map(() => '?').join(',')
+    try {
+      const { results } = await db
+        .prepare(
+          `SELECT recipe_id, name_es, crafted_item_id, reagents_json
+           FROM recipe_catalog
+           WHERE recipe_id IN (${placeholders})`,
+        )
+        .bind(...chunk)
+        .all()
+      for (const row of results || []) {
+        let reagents = []
+        try {
+          reagents = JSON.parse(row.reagents_json || '[]')
+        } catch {
+          reagents = []
+        }
+        cachedById.set(Number(row.recipe_id), {
+          name_es: row.name_es || '',
+          crafted_item_id: Number(row.crafted_item_id || 0),
+          reagents,
+        })
+      }
+    } catch {
+      // Si la tabla todavía no existe, continuamos sin bloquear
+    }
+  }
+
+  // Resolver hasta 45 recetas faltantes desde Blizzard static-forever-eu en paralelo
+  const missingIds = ids.filter((id) => !cachedById.has(id)).slice(0, 45)
+  if (missingIds.length > 0 && isBlizzardConfigured(env)) {
+    const token = await getBlizzardAccessToken(env)
+    if (token) {
+      const region = String(env.BLIZZARD_REGION || 'eu').trim().toLowerCase()
+      const apiBase = `https://${region}.api.blizzard.com`
+      const staticNs = `static-forever-${region}`
+      const nowIso = new Date().toISOString()
+
+      for (let i = 0; i < missingIds.length; i += 10) {
+        const batch = missingIds.slice(i, i + 10)
+        await Promise.all(
+          batch.map(async (rid) => {
+            const res = await fetchBlizzardJson(
+              `${apiBase}/data/wow/recipe/${rid}?namespace=${staticNs}&locale=es_ES`,
+              token,
+            )
+            if (!res.ok || !res.data) return
+            const nameEs = String(res.data.name || '').trim()
+            const craftedItemId = Number(res.data.crafted_item?.id || 0)
+            const reagents = (Array.isArray(res.data.reagents) ? res.data.reagents : [])
+              .map((rg) => ({
+                id: Number(rg?.reagent?.id || 0),
+                name: String(rg?.reagent?.name || '').trim(),
+                qty: Math.max(1, Number(rg?.quantity || 1)),
+              }))
+              .filter((rg) => rg.name)
+            cachedById.set(rid, { name_es: nameEs, crafted_item_id: craftedItemId, reagents })
+            try {
+              await db
+                .prepare(
+                  `INSERT OR REPLACE INTO recipe_catalog (recipe_id, name_es, crafted_item_id, reagents_json, updated_at)
+                   VALUES (?, ?, ?, ?, ?)`,
+                )
+                .bind(rid, nameEs, craftedItemId, JSON.stringify(reagents), nowIso)
+                .run()
+            } catch {
+              // No bloquear si falla el cacheo individual
+            }
+          }),
+        )
+      }
+    }
+  }
+
+  return list
+    .map((r) => {
+      const rid = Number(r?.id || 0)
+      const cat = cachedById.get(rid)
+      return {
+        id: rid,
+        name: cat?.name_es || String(r?.name || '').trim(),
+        name_en: String(r?.name || '').trim(),
+        crafted_item_id: cat?.crafted_item_id || 0,
+        reagents: cat?.reagents || [],
+      }
+    })
+    .filter((r) => r.id > 0 && r.name)
+    .sort((a, b) => a.name.localeCompare(b.name, 'es'))
 }

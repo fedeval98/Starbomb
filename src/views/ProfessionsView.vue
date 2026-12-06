@@ -27,10 +27,16 @@ import {
   ExternalLink,
   GraduationCap,
   Fish,
+  Crown,
+  Users,
+  UserPlus,
+  UserMinus,
 } from 'lucide-vue-next'
 import { apiFetch } from '@/lib/api'
 import {
+  characterSheetPath,
   getProfessionIconUrl,
+  wowClassColorClass,
   wowheadItemUrl,
   wowheadNpcUrl,
   wowheadRecipeUrl,
@@ -170,6 +176,188 @@ function saveLocalProgress() {
 const activeProfession = computed(
   () => ALL_PROFESSIONS.find((p) => p.id === selectedId.value) || CRAFTING_PROFESSIONS[0],
 )
+
+// Materiales clave y datos base de los Gremios de Producción (personajes reales de Starbomb)
+const PROFESSION_GUILD_MATERIALS = {
+  alchemy: 'Hierbas, Viales vacíos, Aceite de pescado y Sangres de monstruos.',
+  blacksmithing: 'Lingotes de cobre, bronce, hierro, acero, mithril y torio; piedras de afilar.',
+  tailoring: 'Paño de lino, lana, seda, tejido mágico y paño rúnico; hilos y tintes.',
+  leatherworking: 'Cuero ligero, medio, pesado, grueso y basto; hilos, sal y escamas.',
+  engineering: 'Lingotes, piedras, paños, cuero, pólvora y gemas.',
+  enchanting: 'Polvo extraño, esencia mágica inferior y superior, fragmentos y varas.',
+  cooking: 'Recetas, ingredientes, carnes, pescados y platos preparados para alimentar a la hermandad.',
+  firstaid: 'Vendas de lino, lana, seda, paño mágico y runa, para mantener a la hermandad en combate.',
+}
+
+const PROFESSION_GUILD_FALLBACK = {
+  alchemy: {
+    leaders: [{ character_key: 'zelda lindsman', name: 'Zelda Lindsman', class_name: 'Chamán' }],
+    members: [{ character_key: 'kaith liebrestelar', name: 'Kaith Liebrestelar', class_name: 'Sacerdote' }],
+  },
+  blacksmithing: {
+    leaders: [{ character_key: 'fhor ellin', name: 'Fhor Ellin', class_name: 'Paladín' }],
+    members: [],
+  },
+  tailoring: {
+    leaders: [{ character_key: 'auurii novahart', name: 'Auurii Novahart', class_name: 'Mago' }],
+    members: [{ character_key: 'johannes townsend', name: 'Johannes Townsend', class_name: 'Sacerdote' }],
+  },
+  leatherworking: {
+    leaders: [{ character_key: 'trauman grim', name: 'Trauman Grim', class_name: 'Pícaro' }],
+    members: [{ character_key: 'susurro cuervonegro', name: 'Susurro Cuervonegro', class_name: 'Pícaro' }],
+  },
+  engineering: {
+    leaders: [{ character_key: 'silencio cuervonegro', name: 'Silencio Cuervonegro', class_name: 'Pícaro' }],
+    members: [],
+  },
+  enchanting: {
+    leaders: [{ character_key: 'polaris delasnieves', name: 'Polaris Delasnieves', class_name: 'Brujo' }],
+    members: [{ character_key: 'johannes townsend', name: 'Johannes Townsend', class_name: 'Sacerdote' }],
+  },
+  cooking: {
+    leaders: [{ character_key: 'yolucho portuano', name: 'Yolucho Portuano', class_name: 'Paladín' }],
+    members: [{ character_key: 'johannes townsend', name: 'Johannes Townsend', class_name: 'Sacerdote' }],
+  },
+  firstaid: {
+    leaders: [{ character_key: 'comandante luzestelar', name: 'Comandante Luzestelar', class_name: 'Paladín' }],
+    members: [],
+  },
+}
+
+const professionGuilds = ref({})
+const myAccountCharacters = ref([])
+const joinCharacterName = ref('')
+const showJoinPicker = ref(false)
+const joiningGuild = ref(false)
+
+function normalizeCharKey(raw) {
+  return String(raw || '')
+    .trim()
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/\s+/g, ' ')
+}
+
+const activeProfessionGuild = computed(() => {
+  const pid = activeProfession.value?.id
+  if (!pid || !PROFESSION_GUILD_MATERIALS[pid]) return null
+  const live = professionGuilds.value[pid]
+  const fallback = PROFESSION_GUILD_FALLBACK[pid] || { leaders: [], members: [] }
+  return {
+    id: pid,
+    leaders: live?.leaders || fallback.leaders,
+    members: live?.members || fallback.members,
+    materials: PROFESSION_GUILD_MATERIALS[pid],
+  }
+})
+
+const myCharacterKeys = computed(() => {
+  const keys = new Set()
+  if (auth.displayName) keys.add(normalizeCharKey(auth.displayName))
+  for (const c of myAccountCharacters.value) {
+    if (c.name_key) keys.add(c.name_key)
+    else if (c.name) keys.add(normalizeCharKey(c.name))
+  }
+  return keys
+})
+
+const myGuildMembership = computed(() => {
+  const g = activeProfessionGuild.value
+  if (!g || !auth.isMember) return null
+  const uid = auth.user?.id || ''
+  const asLeader = g.leaders.find(
+    (m) => (uid && m.user_id === uid) || myCharacterKeys.value.has(m.character_key),
+  )
+  if (asLeader) return { ...asLeader, role: 'leader' }
+  const asMember = g.members.find(
+    (m) => (uid && m.user_id === uid) || myCharacterKeys.value.has(m.character_key),
+  )
+  if (asMember) return { ...asMember, role: 'member' }
+  return null
+})
+
+async function loadProfessionGuilds() {
+  try {
+    const data = await apiFetch('/api/professions/guilds')
+    if (data?.guilds) professionGuilds.value = data.guilds
+  } catch {
+    // Fallback local activo si aún no responde la API
+  }
+}
+
+async function loadMyAccountCharacters() {
+  if (!auth.isMember || !auth.user?.id) return
+  try {
+    const data = await apiFetch('/api/members')
+    const me = (data.members || []).find((m) => m.id === auth.user.id)
+    myAccountCharacters.value = (me?.characters || []).map((c) => ({
+      name: c.name,
+      name_key: c.name_key || normalizeCharKey(c.name),
+      class_name: c.class_name || '',
+    }))
+    if (!joinCharacterName.value) {
+      joinCharacterName.value = myAccountCharacters.value[0]?.name || auth.displayName || ''
+    }
+  } catch {
+    joinCharacterName.value = auth.displayName || ''
+  }
+}
+
+async function handleJoinClick() {
+  if (!auth.isMember || !activeProfessionGuild.value) return
+  if (myAccountCharacters.value.length === 0) {
+    await loadMyAccountCharacters()
+  }
+  if (myAccountCharacters.value.length > 1 && !showJoinPicker.value) {
+    joinCharacterName.value = myAccountCharacters.value[0]?.name || auth.displayName || ''
+    showJoinPicker.value = true
+    return
+  }
+  await joinActiveProfessionGuild(joinCharacterName.value || auth.displayName || '')
+}
+
+async function joinActiveProfessionGuild(charName) {
+  if (!activeProfessionGuild.value) return
+  joiningGuild.value = true
+  errorMessage.value = ''
+  statusMessage.value = ''
+  try {
+    const res = await apiFetch(
+      `/api/professions/guilds/${encodeURIComponent(activeProfessionGuild.value.id)}/join`,
+      {
+        method: 'POST',
+        body: { character_name: charName || auth.displayName || '' },
+      },
+    )
+    if (res?.guilds) professionGuilds.value = res.guilds
+    showJoinPicker.value = false
+    statusMessage.value = `¡${res.character_name || charName} se sumó al gremio de ${activeProfession.value.name}!`
+  } catch (err) {
+    errorMessage.value = err.message || 'No se pudo sumar al gremio.'
+  } finally {
+    joiningGuild.value = false
+  }
+}
+
+async function leaveActiveProfessionGuild() {
+  if (!activeProfessionGuild.value || !myGuildMembership.value) return
+  joiningGuild.value = true
+  errorMessage.value = ''
+  statusMessage.value = ''
+  try {
+    const res = await apiFetch(
+      `/api/professions/guilds/${encodeURIComponent(activeProfessionGuild.value.id)}/join?character=${encodeURIComponent(myGuildMembership.value.character_key)}`,
+      { method: 'DELETE' },
+    )
+    if (res?.guilds) professionGuilds.value = res.guilds
+    statusMessage.value = `Retiraste a ${myGuildMembership.value.name} del gremio de ${activeProfession.value.name}.`
+  } catch (err) {
+    errorMessage.value = err.message || 'No se pudo salir del gremio.'
+  } finally {
+    joiningGuild.value = false
+  }
+}
 
 const isCrafting = computed(() => activeProfession.value.type === 'crafting')
 
@@ -346,6 +534,7 @@ function selectProfession(id) {
     mode.value = 'ah_cheapest'
   }
   expandedAlts.value = {}
+  showJoinPicker.value = false
   router.replace({ query: { ...route.query, p: id } }).catch(() => {})
 }
 
@@ -573,6 +762,8 @@ watch(
 onMounted(() => {
   loadLocalProgress()
   loadPrices()
+  loadProfessionGuilds()
+  loadMyAccountCharacters()
 })
 </script>
 
@@ -789,6 +980,182 @@ onMounted(() => {
               </button>
             </div>
           </div>
+        </div>
+
+        <!-- Gremio de Producción: Líder, Miembros (personajes reales) + Botón Sumarme -->
+        <div
+          v-if="activeProfessionGuild"
+          class="mt-4 space-y-2.5 rounded-xl border border-[#d4af37]/25 bg-[#0b1020]/70 px-4 py-3"
+        >
+          <div class="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+            <div class="flex flex-wrap items-center gap-x-4 gap-y-2 text-xs">
+              <!-- Líder del gremio -->
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="inline-flex items-center gap-1 text-[10px] font-bold uppercase tracking-[0.16em] text-[#ebd074]">
+                  <Crown class="h-3.5 w-3.5" aria-hidden="true" />
+                  Líder del gremio
+                </span>
+                <RouterLink
+                  v-for="leader in activeProfessionGuild.leaders"
+                  :key="leader.character_key"
+                  :to="characterSheetPath(leader.character_key)"
+                  class="inline-flex items-center gap-1.5 rounded-full border border-[#d4af37]/45 bg-[#d4af37]/15 py-0.5 pr-2.5 pl-1 font-semibold transition hover:border-[#ebd074] hover:bg-[#d4af37]/28"
+                  title="Ver ficha y recetas del líder"
+                >
+                  <img
+                    v-if="leader.avatar_url"
+                    :src="leader.avatar_url"
+                    :alt="leader.name"
+                    width="20"
+                    height="20"
+                    class="h-5 w-5 rounded-full border border-[#d4af37]/50 object-cover"
+                  />
+                  <span
+                    v-else
+                    class="flex h-5 w-5 items-center justify-center rounded-full bg-[#1a243d] text-[9px] font-bold text-[#ebd074]"
+                  >
+                    {{ leader.name.slice(0, 2).toUpperCase() }}
+                  </span>
+                  <span :class="leader.class_name ? wowClassColorClass(leader.class_name) : 'text-[#f7e29c]'">
+                    {{ leader.name }}
+                  </span>
+                  <span
+                    v-if="leader.skill > 0"
+                    class="rounded bg-black/35 px-1 font-mono text-[10px] text-[#ebd074] tabular-nums"
+                  >
+                    {{ leader.skill }}
+                  </span>
+                </RouterLink>
+              </div>
+
+              <!-- Miembros del gremio -->
+              <div class="flex flex-wrap items-center gap-1.5">
+                <span class="inline-flex items-center gap-1 text-[10px] font-bold uppercase tracking-[0.16em] text-[#9da7c0]">
+                  <Users class="h-3.5 w-3.5" aria-hidden="true" />
+                  Miembros ({{ activeProfessionGuild.members.length }})
+                </span>
+                <template v-if="activeProfessionGuild.members.length > 0">
+                  <RouterLink
+                    v-for="member in activeProfessionGuild.members"
+                    :key="member.character_key"
+                    :to="characterSheetPath(member.character_key)"
+                    class="inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-white/5 py-0.5 pr-2.5 pl-1 font-medium transition hover:border-[#ebd074]/55 hover:bg-white/10"
+                    title="Ver ficha y recetas del miembro"
+                  >
+                    <img
+                      v-if="member.avatar_url"
+                      :src="member.avatar_url"
+                      :alt="member.name"
+                      width="18"
+                      height="18"
+                      class="h-4.5 w-4.5 rounded-full border border-white/25 object-cover"
+                    />
+                    <span
+                      v-else
+                      class="flex h-4.5 w-4.5 items-center justify-center rounded-full bg-[#1a243d] text-[9px] font-bold text-[#c3cbe0]"
+                    >
+                      {{ member.name.slice(0, 2).toUpperCase() }}
+                    </span>
+                    <span :class="member.class_name ? wowClassColorClass(member.class_name) : 'text-[#d6dced]'">
+                      {{ member.name }}
+                    </span>
+                    <span
+                      v-if="member.skill > 0"
+                      class="rounded bg-black/35 px-1 font-mono text-[10px] text-[#b7c0d8] tabular-nums"
+                    >
+                      {{ member.skill }}
+                    </span>
+                  </RouterLink>
+                </template>
+                <span v-else class="text-[11px] italic text-[#7e89a6]">
+                  Sin miembros aún
+                </span>
+              </div>
+            </div>
+
+            <!-- Botón Sumarme / Salir del gremio -->
+            <div class="flex shrink-0 flex-wrap items-center gap-2">
+              <template v-if="auth.isMember">
+                <template v-if="myGuildMembership?.role === 'leader'">
+                  <span class="inline-flex items-center gap-1 rounded-full border border-[#d4af37]/40 bg-[#d4af37]/12 px-3 py-1 text-[11px] font-semibold text-[#ebd074]">
+                    <Crown class="h-3 w-3" aria-hidden="true" />
+                    Sos líder de este gremio
+                  </span>
+                </template>
+                <template v-else-if="myGuildMembership?.role === 'member'">
+                  <span class="inline-flex items-center gap-1 rounded-full border border-emerald-400/35 bg-emerald-500/12 px-2.5 py-1 text-[11px] font-semibold text-emerald-300">
+                    <Check class="h-3 w-3" aria-hidden="true" />
+                    Sos miembro
+                  </span>
+                  <button
+                    type="button"
+                    :disabled="joiningGuild"
+                    class="inline-flex items-center gap-1 rounded-full border border-rose-500/35 px-2.5 py-1 text-[11px] font-semibold text-rose-300 transition hover:bg-rose-500/15 disabled:opacity-50"
+                    @click="leaveActiveProfessionGuild"
+                  >
+                    <UserMinus class="h-3 w-3" aria-hidden="true" />
+                    Salir
+                  </button>
+                </template>
+                <template v-else>
+                  <div v-if="showJoinPicker && myAccountCharacters.length > 1" class="flex flex-wrap items-center gap-1.5">
+                    <select
+                      v-model="joinCharacterName"
+                      aria-label="Elegir personaje para sumarse al gremio"
+                      class="grimorio-input py-1 pr-6 pl-2.5 text-xs"
+                    >
+                      <option
+                        v-for="ch in myAccountCharacters"
+                        :key="ch.name_key"
+                        :value="ch.name"
+                      >
+                        {{ ch.name }}
+                      </option>
+                    </select>
+                    <button
+                      type="button"
+                      :disabled="joiningGuild"
+                      class="btn-gold inline-flex items-center gap-1 rounded-full px-3 py-1.5 text-xs disabled:opacity-50"
+                      @click="joinActiveProfessionGuild(joinCharacterName)"
+                    >
+                      <Check class="h-3.5 w-3.5" aria-hidden="true" />
+                      Confirmar
+                    </button>
+                    <button
+                      type="button"
+                      class="rounded-full border border-white/15 px-2 py-1 text-[11px] text-[#9da7c0] hover:text-white"
+                      @click="showJoinPicker = false"
+                    >
+                      Cancelar
+                    </button>
+                  </div>
+                  <button
+                    v-else
+                    type="button"
+                    :disabled="joiningGuild"
+                    class="btn-outline-gold inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-semibold disabled:opacity-50"
+                    @click="handleJoinClick"
+                  >
+                    <UserPlus class="h-3.5 w-3.5" aria-hidden="true" />
+                    {{ joiningGuild ? 'Sumando…' : 'Sumarme al gremio' }}
+                  </button>
+                </template>
+              </template>
+              <RouterLink
+                v-else
+                to="/acceso"
+                class="btn-outline-gold inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-semibold"
+              >
+                <UserPlus class="h-3.5 w-3.5" aria-hidden="true" />
+                Ingresar para sumarme
+              </RouterLink>
+            </div>
+          </div>
+
+          <p class="border-t border-white/8 pt-2 text-[11px] leading-relaxed text-[#9da7c0]">
+            <span class="font-semibold text-[#c9d1e4]">Aportes del gremio:</span>
+            {{ activeProfessionGuild.materials }}
+          </p>
         </div>
 
         <!-- Strategy Mode Selector + KPIs -->

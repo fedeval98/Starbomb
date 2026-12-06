@@ -5,11 +5,14 @@ import {
   ArrowLeft,
   ArrowUpRight,
   BookOpen,
+  ChevronDown,
   ExternalLink,
   Heart,
   Lock,
+  Mail,
   RefreshCw,
   ScrollText,
+  Search,
   Shield,
   Sparkles,
   Swords,
@@ -48,6 +51,67 @@ const loading = ref(true)
 const refreshing = ref(false)
 const error = ref('')
 const renderFallback = ref(false)
+
+// Desplegable de recetas aprendidas por profesión (Blizzard API WoW Forever)
+const expandedProfId = ref('')
+const recipesByProf = ref({})
+const loadingProfRecipes = ref('')
+const recipeSearch = ref('')
+
+async function toggleProfessionRecipes(prof) {
+  if (!prof?.id || !character.value?.name_key) return
+  if (expandedProfId.value === prof.id) {
+    expandedProfId.value = ''
+    return
+  }
+  expandedProfId.value = prof.id
+  recipeSearch.value = ''
+  if (recipesByProf.value[prof.id]) return
+
+  loadingProfRecipes.value = prof.id
+  try {
+    const data = await apiFetch(
+      `/api/characters/${encodeURIComponent(character.value.name_key)}/recipes?profession=${encodeURIComponent(prof.id)}`,
+    )
+    recipesByProf.value = {
+      ...recipesByProf.value,
+      [prof.id]: data.recipes || [],
+    }
+  } catch {
+    recipesByProf.value = {
+      ...recipesByProf.value,
+      [prof.id]: [],
+    }
+  } finally {
+    loadingProfRecipes.value = ''
+  }
+}
+
+function filteredRecipesFor(profId) {
+  const list = recipesByProf.value[profId] || []
+  const q = recipeSearch.value
+    .trim()
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+  if (!q) return list
+  return list.filter((r) => {
+    const hay = `${r.name || ''} ${r.name_en || ''} ${(r.reagents || []).map((rg) => rg.name).join(' ')}`
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+    return hay.includes(q)
+  })
+}
+
+function buildBoardRequestLink(rec, prof) {
+  const params = new URLSearchParams()
+  params.set('pedir', rec.name)
+  if (rec.crafted_item_id) params.set('itemId', String(rec.crafted_item_id))
+  if (prof?.name) params.set('cat', prof.name)
+  if (character.value?.display_name) params.set('crafter', character.value.display_name)
+  return `/?${params.toString()}#tablon`
+}
 const activeTab = ref('armory') // 'armory' | 'talents'
 
 function guildRankLabel(rank) {
@@ -152,6 +216,9 @@ async function loadCharacterSheet(force = false) {
   else loading.value = true
   error.value = ''
   renderFallback.value = false
+  expandedProfId.value = ''
+  recipesByProf.value = {}
+  recipeSearch.value = ''
 
   try {
     const data = await apiFetch(`/api/characters/${encodeURIComponent(rawKey)}`, { force })
@@ -826,55 +893,171 @@ watch(
         <!-- Izquierda: Profesiones + Grimorio -->
         <div class="space-y-6 lg:col-span-5">
           <section class="grimorio-panel rounded-2xl p-5 sm:p-6">
-            <div class="flex items-center gap-2 border-b border-[var(--border-gold)] pb-3.5">
-              <Wrench class="h-4.5 w-4.5 text-[#ebd074]" aria-hidden="true" />
-              <h2 class="font-display text-lg font-bold text-[#ebd074]">Profesiones Activas</h2>
+            <div class="flex items-center justify-between gap-2 border-b border-[var(--border-gold)] pb-3.5">
+              <div class="flex items-center gap-2">
+                <Wrench class="h-4.5 w-4.5 text-[#ebd074]" aria-hidden="true" />
+                <h2 class="font-display text-lg font-bold text-[#ebd074]">Profesiones Activas</h2>
+              </div>
+              <span class="text-[11px] text-[#9da7c0]">Clic para ver recetas</span>
             </div>
 
             <div v-if="!character.professions?.length" class="py-8 text-center text-xs text-[#8f9bb8]">
               Este personaje aún no tiene profesiones registradas en Blizzard API.
             </div>
 
-            <div v-else class="mt-4 space-y-4">
+            <div v-else class="mt-4 space-y-3">
               <div
                 v-for="prof in character.professions"
                 :key="prof.id"
-                class="rounded-xl border border-white/10 bg-[#0b1020]/70 p-3.5"
+                class="overflow-hidden rounded-xl border transition"
+                :class="
+                  expandedProfId === prof.id
+                    ? 'border-[#ebd074]/55 bg-[#0c1326]'
+                    : 'border-white/10 bg-[#0b1020]/70 hover:border-[#d4af37]/40'
+                "
               >
-                <div class="flex items-center justify-between gap-2">
-                  <div class="flex items-center gap-2.5 min-w-0">
-                    <img
-                      v-if="getProfessionIconUrl(prof.id || prof.name)"
-                      :src="getProfessionIconUrl(prof.id || prof.name)"
-                      alt=""
-                      aria-hidden="true"
-                      width="24"
-                      height="24"
-                      loading="lazy"
-                      class="h-6 w-6 shrink-0 rounded border border-[#d4af37]/50 object-cover"
-                    />
-                    <span class="truncate text-sm font-semibold text-[#f3ede0]">{{ prof.name }}</span>
+                <button
+                  type="button"
+                  class="w-full p-3.5 text-left"
+                  :aria-expanded="expandedProfId === prof.id"
+                  @click="toggleProfessionRecipes(prof)"
+                >
+                  <div class="flex items-center justify-between gap-2">
+                    <div class="flex min-w-0 items-center gap-2.5">
+                      <img
+                        v-if="getProfessionIconUrl(prof.id || prof.name)"
+                        :src="getProfessionIconUrl(prof.id || prof.name)"
+                        alt=""
+                        aria-hidden="true"
+                        width="24"
+                        height="24"
+                        loading="lazy"
+                        class="h-6 w-6 shrink-0 rounded border border-[#d4af37]/50 object-cover"
+                      />
+                      <div class="min-w-0">
+                        <span class="block truncate text-sm font-semibold text-[#f3ede0]">
+                          {{ prof.name }}
+                        </span>
+                        <span class="text-[11px] text-[#9da7c0]">
+                          {{
+                            prof.recipeCount > 0
+                              ? `${prof.recipeCount} recetas aprendidas`
+                              : 'Ver recetas aprendidas'
+                          }}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div class="flex shrink-0 items-center gap-2">
+                      <span class="font-mono text-xs font-bold text-[#ebd074] tabular-nums">
+                        {{ prof.skill }} / {{ prof.maxSkill }}
+                      </span>
+                      <ChevronDown
+                        class="h-4 w-4 text-[#9da7c0] transition-transform duration-200"
+                        :class="expandedProfId === prof.id ? 'rotate-180 text-[#ebd074]' : ''"
+                        aria-hidden="true"
+                      />
+                    </div>
                   </div>
-                  <span class="font-mono text-xs font-bold text-[#ebd074] tabular-nums">
-                    {{ prof.skill }} / {{ prof.maxSkill }}
-                  </span>
-                </div>
 
-                <div class="mt-2.5 h-2 w-full overflow-hidden rounded-full bg-white/10">
-                  <div
-                    class="h-full rounded-full bg-gradient-to-r from-[#c89d28] via-[#ebd074] to-emerald-400"
-                    :style="{ width: `${professionPercent(prof)}%` }"
-                  />
-                </div>
+                  <div class="mt-2.5 h-2 w-full overflow-hidden rounded-full bg-white/10">
+                    <div
+                      class="h-full rounded-full bg-gradient-to-r from-[#c89d28] via-[#ebd074] to-emerald-400"
+                      :style="{ width: `${professionPercent(prof)}%` }"
+                    />
+                  </div>
+                </button>
 
-                <div v-if="prof.guideId" class="mt-2.5 flex justify-end">
-                  <RouterLink
-                    :to="`/profesiones?p=${prof.guideId}&from=${Math.min(299, prof.skill)}`"
-                    class="inline-flex items-center gap-1 text-xs font-semibold text-[#ebd074] transition hover:text-[#fff1b8] hover:underline"
-                  >
-                    Ver guía óptima desde nivel {{ prof.skill }}
-                    <ArrowUpRight class="h-3.5 w-3.5" aria-hidden="true" />
-                  </RouterLink>
+                <!-- Lista desplegable de recetas aprendidas del personaje -->
+                <div
+                  v-if="expandedProfId === prof.id"
+                  class="border-t border-white/10 bg-[#080d1a]/85 px-3.5 py-3"
+                >
+                  <div v-if="loadingProfRecipes === prof.id" class="py-4 text-center text-xs text-[#9da7c0]">
+                    Consultando recetas aprendidas en WoW Forever…
+                  </div>
+
+                  <template v-else-if="(recipesByProf[prof.id] || []).length > 0">
+                    <div class="relative mb-2.5">
+                      <Search
+                        class="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-[#7f8aa8]"
+                        aria-hidden="true"
+                      />
+                      <input
+                        v-model="recipeSearch"
+                        type="search"
+                        :aria-label="`Buscar recetas de ${prof.name}`"
+                        :placeholder="`Buscar entre ${(recipesByProf[prof.id] || []).length} recetas de ${prof.name}…`"
+                        class="grimorio-input py-1.5 pl-8 text-xs"
+                      />
+                    </div>
+
+                    <ul class="max-h-72 space-y-1.5 overflow-y-auto pr-1">
+                      <li
+                        v-for="rec in filteredRecipesFor(prof.id)"
+                        :key="rec.id"
+                        class="flex items-start justify-between gap-2 rounded-lg border border-white/8 bg-[#0e1528]/90 px-2.5 py-2"
+                      >
+                        <div class="min-w-0">
+                          <div class="flex items-center gap-1.5">
+                            <a
+                              v-if="rec.crafted_item_id > 0"
+                              :href="wowheadItemUrl(rec.crafted_item_id)"
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              class="truncate text-xs font-semibold text-[#f3ede0] transition hover:text-[#ebd074] hover:underline"
+                            >
+                              {{ rec.name }}
+                            </a>
+                            <span v-else class="truncate text-xs font-semibold text-[#f3ede0]">
+                              {{ rec.name }}
+                            </span>
+                            <ExternalLink
+                              v-if="rec.crafted_item_id > 0"
+                              class="h-3 w-3 shrink-0 text-[#7f8aa8]"
+                              aria-hidden="true"
+                            />
+                          </div>
+                          <p
+                            v-if="rec.reagents?.length"
+                            class="mt-0.5 truncate text-[10px] text-[#8f9bb8]"
+                          >
+                            {{ rec.reagents.map((rg) => `${rg.qty}× ${rg.name}`).join(' · ') }}
+                          </p>
+                        </div>
+
+                        <RouterLink
+                          :to="buildBoardRequestLink(rec, prof)"
+                          class="inline-flex shrink-0 items-center gap-1 rounded-md border border-[#d4af37]/40 bg-[#d4af37]/12 px-2 py-1 text-[10px] font-semibold text-[#ebd074] transition hover:bg-[#d4af37]/25"
+                          :title="`Pedir ${rec.name} en el Tablón etiquetando a ${character.display_name}`"
+                        >
+                          <Mail class="h-3 w-3" aria-hidden="true" />
+                          Pedir
+                        </RouterLink>
+                      </li>
+                    </ul>
+
+                    <p
+                      v-if="filteredRecipesFor(prof.id).length === 0"
+                      class="py-3 text-center text-xs text-[#8f9bb8]"
+                    >
+                      Ninguna receta coincide con «{{ recipeSearch }}».
+                    </p>
+                  </template>
+
+                  <p v-else class="py-3 text-center text-xs text-[#8f9bb8]">
+                    Esta profesión no reporta recetas crafteables en Blizzard API.
+                  </p>
+
+                  <div v-if="prof.guideId" class="mt-3 flex justify-end border-t border-white/8 pt-2.5">
+                    <RouterLink
+                      :to="`/profesiones?p=${prof.guideId}&from=${Math.min(299, prof.skill)}`"
+                      class="inline-flex items-center gap-1 text-xs font-semibold text-[#ebd074] transition hover:text-[#fff1b8] hover:underline"
+                    >
+                      Ver guía óptima desde nivel {{ prof.skill }}
+                      <ArrowUpRight class="h-3.5 w-3.5" aria-hidden="true" />
+                    </RouterLink>
+                  </div>
                 </div>
               </div>
             </div>

@@ -47,12 +47,14 @@ const tooltip = computed(() => {
 const circleSizeClass = computed(() => {
   if (props.size === 'lg') return 'h-9 w-9'
   if (props.size === 'sm') return 'h-6 w-6'
+  if (props.size === 'xs') return 'h-4 w-4'
   return 'h-7 w-7'
 })
 
 const svgSizeClass = computed(() => {
   if (props.size === 'lg') return 'h-5 w-5'
   if (props.size === 'sm') return 'h-3.5 w-3.5'
+  if (props.size === 'xs') return 'h-2.5 w-2.5'
   return 'h-4 w-4'
 })
 </script>

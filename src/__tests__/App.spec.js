@@ -15,8 +15,11 @@ import {
 import { apiFetch, clearApiCache } from '@/lib/api'
 import { buildBookPages, parseDaySubheading } from '@/lib/paginator'
 import {
+  BOARD_DURATION_OPTIONS,
   BOARD_ITEMS_BY_ID,
+  buildEventGroups,
   computeGuildCodPricing,
+  formatLocalEventDateTime,
   formatTimeRemaining,
 } from '@/lib/boardItems'
 import {
@@ -501,7 +504,7 @@ describe("Dreamer's WoW Forever Tracker Parser", () => {
         }
       }
     }
-    expect(totalRecipes).toBe(134)
+    expect(totalRecipes).toBe(138)
 
     const tailoring = CRAFTING_PROFESSIONS.find((p) => p.id === 'tailoring')
     const route = optimizeProfessionRoute(tailoring, { fromSkill: 1, toSkill: 300 })
@@ -942,6 +945,43 @@ describe('Guild Bulletin Board (Contra Reembolso -50% y vigencia 24hs)', () => {
 
     const now = new Date('2026-12-03T22:00:00.000Z').getTime()
     expect(formatTimeRemaining('2026-12-04T21:15:00.000Z', now)).toBe('23h 15m')
-    expect(formatTimeRemaining('2026-12-03T21:59:00.000Z', now)).toBe('Expirado')
+    expect(formatTimeRemaining('2026-12-06T22:00:00.000Z', now)).toBe('3d 0h')
+    expect(formatTimeRemaining('2026-12-03T21:59:00.000Z', now)).toBe('Cerrado')
+    expect(BOARD_DURATION_OPTIONS).toEqual([24, 48, 72])
+  })
+
+  it('auto-creates Group 2 when role cap (1 Tank / 1 Healer / 3 DPS) is reached in Group 1', () => {
+    const signups = [
+      { id: 's1', user_id: 'u1', character_name: 'Fhor Ellin', role: 'tank', group_number: 1, is_streaming: false },
+      { id: 's2', user_id: 'u2', character_name: 'Yolucho Portuano', role: 'healer', group_number: 1, is_streaming: true },
+      { id: 's3', user_id: 'u3', character_name: 'Polaris Delasnieves', role: 'dps', group_number: 1, is_streaming: false },
+    ]
+    // Un 2do Tank debe disparar automáticamente Grupo 2
+    const forTank = buildEventGroups(signups, 'tank', 'u4')
+    expect(forTank.selectableGroups).toHaveLength(2)
+    expect(forTank.selectableGroups[0]).toMatchObject({ groupNumber: 1, hasSlot: false })
+    expect(forTank.selectableGroups[1]).toMatchObject({ groupNumber: 2, hasSlot: true, isNew: true })
+
+    // Un 2do DPS todavía tiene cupo en Grupo 1 (1/3)
+    const forDps = buildEventGroups(signups, 'dps', 'u5')
+    expect(forDps.selectableGroups).toHaveLength(1)
+    expect(forDps.selectableGroups[0]).toMatchObject({ groupNumber: 1, taken: 1, cap: 3, hasSlot: true })
+  })
+
+  it('converts event UTC timestamp automatically to each viewer local timezone (Spain 18:00 -> Argentina 14:00)', () => {
+    // 24/12 18:00 en España (CET, UTC+1) equivale a 17:00 UTC
+    const spainEventUtc = '2026-12-24T17:00:00.000Z'
+    expect(formatLocalEventDateTime(spainEventUtc, '', 'Europe/Madrid')).toBe('24/12 · 18:00 hs')
+    expect(formatLocalEventDateTime(spainEventUtc, '', 'America/Argentina/Buenos_Aires')).toBe(
+      '24/12 · 14:00 hs',
+    )
+  })
+
+  it('uses accurate WoW Forever crafting thresholds (e.g., Manteo de lino reforzado is gray at 101)', () => {
+    const tailoring = CRAFTING_PROFESSIONS.find((p) => p.id === 'tailoring')
+    const cape = tailoring.recipes.find((r) => r.id === 'tai-3')
+    expect(cape.orange).toBe(60)
+    expect(cape.gray).toBe(100)
+    expect(skillUpProbability(cape, 101)).toBe(0)
   })
 })

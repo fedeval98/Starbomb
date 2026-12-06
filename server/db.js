@@ -157,6 +157,7 @@ const SCHEMA_STATEMENTS = [
     author_avatar TEXT NOT NULL DEFAULT '',
     title TEXT NOT NULL,
     description TEXT NOT NULL DEFAULT '',
+    event_date_iso TEXT NOT NULL DEFAULT '',
     event_date_label TEXT NOT NULL DEFAULT '',
     event_location TEXT NOT NULL DEFAULT '',
     item_id INTEGER NOT NULL DEFAULT 0,
@@ -167,6 +168,7 @@ const SCHEMA_STATEMENTS = [
     unit_ah_copper INTEGER NOT NULL DEFAULT 0,
     unit_cod_copper INTEGER NOT NULL DEFAULT 0,
     recipient_character TEXT NOT NULL DEFAULT '',
+    tagged_crafters_json TEXT NOT NULL DEFAULT '[]',
     status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'completed')),
     completed_at TEXT NOT NULL DEFAULT '',
     expires_at TEXT NOT NULL,
@@ -187,6 +189,30 @@ const SCHEMA_STATEMENTS = [
     FOREIGN KEY (contributor_user_id) REFERENCES users(id) ON DELETE CASCADE
   )`,
   `CREATE INDEX IF NOT EXISTS idx_board_contributions_post ON board_contributions(post_id, created_at ASC)`,
+  `CREATE TABLE IF NOT EXISTS board_event_signups (
+    id TEXT PRIMARY KEY,
+    post_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    character_name TEXT NOT NULL,
+    character_key TEXT NOT NULL DEFAULT '',
+    class_name TEXT NOT NULL DEFAULT '',
+    avatar_url TEXT NOT NULL DEFAULT '',
+    role TEXT NOT NULL CHECK (role IN ('tank', 'healer', 'dps')),
+    group_number INTEGER NOT NULL DEFAULT 1,
+    is_streaming INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE (post_id, user_id),
+    FOREIGN KEY (post_id) REFERENCES board_posts(id) ON DELETE CASCADE,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_board_event_signups_post ON board_event_signups(post_id, group_number ASC, created_at ASC)`,
+  `CREATE TABLE IF NOT EXISTS recipe_catalog (
+    recipe_id INTEGER PRIMARY KEY,
+    name_es TEXT NOT NULL DEFAULT '',
+    crafted_item_id INTEGER NOT NULL DEFAULT 0,
+    reagents_json TEXT NOT NULL DEFAULT '[]',
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+  )`,
 ]
 
 let isolateDbReady = false
@@ -281,6 +307,190 @@ async function ensureBoardTables(db) {
   }
 }
 
+async function ensureBoardEventsV4(db) {
+  try {
+    const migrated = await db
+      .prepare("SELECT value FROM guild_meta WHERE key = 'schema_v4_board_events'")
+      .first()
+    if (migrated?.value === 'true') return
+  } catch {
+    // Continuar con migración idempotente
+  }
+  try {
+    await db
+      .prepare("ALTER TABLE board_posts ADD COLUMN event_date_iso TEXT NOT NULL DEFAULT ''")
+      .run()
+  } catch {
+    // Columna ya existente
+  }
+  const ddls = [
+    `CREATE TABLE IF NOT EXISTS board_event_signups (
+      id TEXT PRIMARY KEY,
+      post_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      character_name TEXT NOT NULL,
+      character_key TEXT NOT NULL DEFAULT '',
+      class_name TEXT NOT NULL DEFAULT '',
+      avatar_url TEXT NOT NULL DEFAULT '',
+      role TEXT NOT NULL CHECK (role IN ('tank', 'healer', 'dps')),
+      group_number INTEGER NOT NULL DEFAULT 1,
+      is_streaming INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      UNIQUE (post_id, user_id),
+      FOREIGN KEY (post_id) REFERENCES board_posts(id) ON DELETE CASCADE,
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    )`,
+    `CREATE INDEX IF NOT EXISTS idx_board_event_signups_post ON board_event_signups(post_id, group_number ASC, created_at ASC)`,
+  ]
+  for (const sql of ddls) {
+    await db.prepare(sql).run()
+  }
+  try {
+    await db
+      .prepare("INSERT OR REPLACE INTO guild_meta (key, value) VALUES ('schema_v4_board_events', 'true')")
+      .run()
+  } catch {
+    // Ignorar si guild_meta aún no existe
+  }
+}
+
+async function ensureRecipesV5(db) {
+  try {
+    const migrated = await db
+      .prepare("SELECT value FROM guild_meta WHERE key = 'schema_v5_recipes'")
+      .first()
+    if (migrated?.value === 'true') return
+  } catch {
+    // Continuar con migración idempotente
+  }
+  try {
+    await db
+      .prepare("ALTER TABLE board_posts ADD COLUMN tagged_crafters_json TEXT NOT NULL DEFAULT '[]'")
+      .run()
+  } catch {
+    // Columna ya existente
+  }
+  await db
+    .prepare(
+      `CREATE TABLE IF NOT EXISTS recipe_catalog (
+        recipe_id INTEGER PRIMARY KEY,
+        name_es TEXT NOT NULL DEFAULT '',
+        crafted_item_id INTEGER NOT NULL DEFAULT 0,
+        reagents_json TEXT NOT NULL DEFAULT '[]',
+        updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+      )`,
+    )
+    .run()
+  try {
+    await db
+      .prepare("INSERT OR REPLACE INTO guild_meta (key, value) VALUES ('schema_v5_recipes', 'true')")
+      .run()
+  } catch {
+    // Ignorar si guild_meta aún no existe
+  }
+}
+
+async function ensureProfessionGuildsV6(db) {
+  try {
+    const migrated = await db
+      .prepare("SELECT value FROM guild_meta WHERE key = 'schema_v6_prof_guilds'")
+      .first()
+    if (migrated?.value === 'true') return
+  } catch {
+    // Continuar con migración idempotente
+  }
+
+  await db
+    .prepare(
+      `CREATE TABLE IF NOT EXISTS profession_guild_members (
+        profession_id TEXT NOT NULL,
+        character_key TEXT NOT NULL,
+        character_name TEXT NOT NULL,
+        role TEXT NOT NULL DEFAULT 'member' CHECK (role IN ('leader', 'member')),
+        user_id TEXT NOT NULL DEFAULT '',
+        joined_at TEXT NOT NULL DEFAULT (datetime('now')),
+        PRIMARY KEY (profession_id, character_key)
+      )`,
+    )
+    .run()
+
+  await db
+    .prepare(
+      `CREATE INDEX IF NOT EXISTS idx_prof_guild_prof
+       ON profession_guild_members(profession_id, role, joined_at ASC)`,
+    )
+    .run()
+
+  // Semilla oficial de Gremios de Producción de Starbomb (personajes reales del roster)
+  const seedMembers = [
+    // Alquimia
+    { prof: 'alchemy', key: 'zelda lindsman', name: 'Zelda Lindsman', role: 'leader' },
+    { prof: 'alchemy', key: 'kaith liebrestelar', name: 'Kaith Liebrestelar', role: 'member' },
+    // Herrería
+    { prof: 'blacksmithing', key: 'fhor ellin', name: 'Fhor Ellin', role: 'leader' },
+    // Sastrería (Tela)
+    { prof: 'tailoring', key: 'auurii novahart', name: 'Auurii Novahart', role: 'leader' },
+    { prof: 'tailoring', key: 'johannes townsend', name: 'Johannes Townsend', role: 'member' },
+    // Peletería (Curtiduría)
+    { prof: 'leatherworking', key: 'trauman grim', name: 'Trauman Grim', role: 'leader' },
+    { prof: 'leatherworking', key: 'susurro cuervonegro', name: 'Susurro Cuervonegro', role: 'member' },
+    // Ingeniería
+    { prof: 'engineering', key: 'silencio cuervonegro', name: 'Silencio Cuervonegro', role: 'leader' },
+    // Encantamiento
+    { prof: 'enchanting', key: 'polaris delasnieves', name: 'Polaris Delasnieves', role: 'leader' },
+    { prof: 'enchanting', key: 'johannes townsend', name: 'Johannes Townsend', role: 'member' },
+    // Cocina
+    { prof: 'cooking', key: 'yolucho portuano', name: 'Yolucho Portuano', role: 'leader' },
+    { prof: 'cooking', key: 'johannes townsend', name: 'Johannes Townsend', role: 'member' },
+    // Primeros Auxilios
+    { prof: 'firstaid', key: 'comandante luzestelar', name: 'Comandante Luzestelar', role: 'leader' },
+  ]
+
+  for (const m of seedMembers) {
+    await db
+      .prepare(
+        `INSERT OR IGNORE INTO profession_guild_members
+         (profession_id, character_key, character_name, role, user_id)
+         VALUES (?, ?, ?, ?, '')`,
+      )
+      .bind(m.prof, m.key, m.name, m.role)
+      .run()
+  }
+
+  try {
+    await db
+      .prepare("INSERT OR REPLACE INTO guild_meta (key, value) VALUES ('schema_v6_prof_guilds', 'true')")
+      .run()
+  } catch {
+    // Ignorar si guild_meta aún no existe
+  }
+}
+
+async function ensureBoardMultiItemsV7(db) {
+  try {
+    const migrated = await db
+      .prepare("SELECT value FROM guild_meta WHERE key = 'schema_v7_board_items'")
+      .first()
+    if (migrated?.value === 'true') return
+  } catch {
+    // Continuar con migración idempotente
+  }
+  try {
+    await db
+      .prepare("ALTER TABLE board_posts ADD COLUMN items_json TEXT NOT NULL DEFAULT '[]'")
+      .run()
+  } catch {
+    // Columna ya existente
+  }
+  try {
+    await db
+      .prepare("INSERT OR REPLACE INTO guild_meta (key, value) VALUES ('schema_v7_board_items', 'true')")
+      .run()
+  } catch {
+    // Ignorar si guild_meta aún no existe
+  }
+}
+
 export async function ensureDatabaseReady(db) {
   if (isolateDbReady) return
   // Verifica rápido si ya está inicializado para no repetir DDL en cada request
@@ -289,6 +499,10 @@ export async function ensureDatabaseReady(db) {
     if (seeded?.value === 'true') {
       await ensureBookFormatColumns(db)
       await ensureBoardTables(db)
+      await ensureBoardEventsV4(db)
+      await ensureRecipesV5(db)
+      await ensureProfessionGuildsV6(db)
+      await ensureBoardMultiItemsV7(db)
       isolateDbReady = true
       return
     }
@@ -828,6 +1042,9 @@ export async function ensureDatabaseReady(db) {
       )
       .run()
   }
+
+  await ensureProfessionGuildsV6(db)
+  await ensureBoardMultiItemsV7(db)
 
   await db
     .prepare("INSERT OR REPLACE INTO guild_meta (key, value) VALUES ('seeded_v1', 'true')")

@@ -3,7 +3,8 @@
 // Los precios base están en cobre y se sobreescriben automáticamente cuando existen precios de Subasta en D1.
 
 export const GUILD_DISCOUNT_RATE = 0.5 // 50% de descuento de Hermandad para envíos Contra Reembolso (C.O.D.)
-export const BOARD_DURATION_HOURS = 24
+export const BOARD_DURATION_OPTIONS = [24, 48, 72]
+export const EVENT_GROUP_CAPS = { tank: 1, healer: 1, dps: 3 }
 
 export const BOARD_ITEMS = [
   // Minería — Menas
@@ -131,16 +132,137 @@ export function computeGuildCodPricing(unitAhCopper, quantity = 1) {
 }
 
 /**
- * Formatea el tiempo restante hasta la expiración de 24h de un anuncio del tablón.
+ * Formatea el tiempo restante hasta la expiración de un anuncio o cierre de evento.
  */
 export function formatTimeRemaining(expiresAtIso, nowMs = Date.now()) {
   if (!expiresAtIso) return ''
   const diffMs = new Date(expiresAtIso).getTime() - nowMs
-  if (!Number.isFinite(diffMs) || diffMs <= 0) return 'Expirado'
+  if (!Number.isFinite(diffMs) || diffMs <= 0) return 'Cerrado'
   const totalMin = Math.floor(diffMs / 60000)
-  const hours = Math.floor(totalMin / 60)
+  const days = Math.floor(totalMin / (60 * 24))
+  const hours = Math.floor((totalMin % (60 * 24)) / 60)
   const mins = totalMin % 60
+  if (days >= 1) return `${days}d ${hours}h`
   if (hours >= 1) return `${hours}h ${String(mins).padStart(2, '0')}m`
   if (mins >= 1) return `${mins}m`
   return '< 1m'
+}
+
+/**
+ * Construye los grupos de un evento respetando cupo estricto 1 Tank · 1 Healer · 3 DPS.
+ * También calcula qué grupos tienen cupo disponible para un rol dado (creando un grupo nuevo si todos están llenos).
+ */
+export function buildEventGroups(signups = [], targetRole = 'dps', excludeUserId = '') {
+  const list = Array.isArray(signups) ? signups : []
+  const maxExisting = list.reduce((acc, s) => Math.max(acc, Number(s.group_number || 1)), 1)
+  const groups = []
+
+  for (let g = 1; g <= maxExisting; g += 1) {
+    const members = list.filter((s) => Number(s.group_number || 1) === g)
+    const tanks = members.filter((s) => s.role === 'tank')
+    const healers = members.filter((s) => s.role === 'healer')
+    const dps = members.filter((s) => s.role === 'dps')
+    groups.push({
+      groupNumber: g,
+      members,
+      tanks,
+      healers,
+      dps,
+      total: members.length,
+      maxTotal: EVENT_GROUP_CAPS.tank + EVENT_GROUP_CAPS.healer + EVENT_GROUP_CAPS.dps,
+    })
+  }
+
+  const safeRole = EVENT_GROUP_CAPS[targetRole] ? targetRole : 'dps'
+  const roleCap = EVENT_GROUP_CAPS[safeRole]
+  const selectableGroups = groups.map((grp) => {
+    const taken = grp.members.filter(
+      (s) => s.role === safeRole && (!excludeUserId || s.user_id !== excludeUserId),
+    ).length
+    return {
+      groupNumber: grp.groupNumber,
+      taken,
+      cap: roleCap,
+      hasSlot: taken < roleCap,
+      isNew: false,
+      total: grp.total,
+    }
+  })
+
+  // Si todos los grupos existentes tienen ese rol lleno, ofrecer automáticamente un nuevo grupo
+  if (!selectableGroups.some((g) => g.hasSlot)) {
+    selectableGroups.push({
+      groupNumber: maxExisting + 1,
+      taken: 0,
+      cap: roleCap,
+      hasSlot: true,
+      isNew: true,
+      total: 0,
+    })
+  }
+
+  return { groups, selectableGroups }
+}
+
+/**
+ * Construye los timestamps ISO UTC exactos para un evento a partir de la fecha/hora local del creador:
+ * - eventAtIso: momento exacto del evento en UTC
+ * - expiresAtIso: cierre automático a las 00:00 hs del día siguiente (en hora local del creador)
+ */
+export function buildLocalEventTimestamps(dateStr, timeStr = '22:00') {
+  const m = String(dateStr || '').match(/^(\d{4})-(\d{2})-(\d{2})$/)
+  if (!m) return null
+  const year = Number(m[1])
+  const month = Number(m[2])
+  const day = Number(m[3])
+
+  const tm = String(timeStr || '').match(/^(\d{2}):(\d{2})$/)
+  const hours = tm ? Number(tm[1]) : 0
+  const minutes = tm ? Number(tm[2]) : 0
+
+  const eventLocal = new Date(year, month - 1, day, hours, minutes, 0, 0)
+  const closeLocal = new Date(year, month - 1, day + 1, 0, 0, 0, 0)
+  if (!Number.isFinite(eventLocal.getTime()) || !Number.isFinite(closeLocal.getTime())) {
+    return null
+  }
+  return {
+    eventAtIso: eventLocal.toISOString(),
+    expiresAtIso: closeLocal.toISOString(),
+  }
+}
+
+/**
+ * Formatea un timestamp ISO UTC de evento a la hora local automática del usuario que lo ve.
+ * Ej: alguien en España (UTC+1) crea un evento 18:00 -> en Argentina (UTC-3) se muestra 14:00 hs.
+ */
+export function formatLocalEventDateTime(isoString, fallbackLabel = '', timeZone = undefined) {
+  const raw = String(isoString || '').trim()
+  if (!raw || !raw.endsWith('Z')) {
+    return fallbackLabel || raw
+  }
+  const date = new Date(raw)
+  if (!Number.isFinite(date.getTime())) {
+    return fallbackLabel || raw
+  }
+  try {
+    const parts = new Intl.DateTimeFormat('es-AR', {
+      day: '2-digit',
+      month: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+      ...(timeZone ? { timeZone } : {}),
+    }).formatToParts(date)
+    const get = (type) => parts.find((p) => p.type === type)?.value || ''
+    const day = get('day')
+    const month = get('month')
+    const hour = get('hour')
+    const minute = get('minute')
+    if (day && month && hour && minute) {
+      return `${day}/${month} · ${hour}:${minute} hs`
+    }
+  } catch {
+    // Fallback al label guardado si Intl falla
+  }
+  return fallbackLabel || raw
 }

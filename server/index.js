@@ -15,11 +15,13 @@ import { isDiscordConfigured, syncDiscordChannelReadOnly } from './discord.js'
 import { backfillTrackedCharactersFromLogs, normalizeCharacterKey } from './tracker.js'
 import {
   fetchBlizzardCharacterLiveDetail,
+  fetchCharacterProfessionsRecipes,
   inferCharacterRole,
   isBlizzardConfigured,
   parseBulkPriceText,
   parseCopperValue,
   resolveMissingItemIcons,
+  resolveRecipeCatalogEs,
   syncBlizzardAhPrices,
   syncBlizzardGuildRoster,
 } from './blizzard.js'
@@ -297,7 +299,15 @@ function parseTrackedProfileRow(row, iconMap = null) {
     row.role ||
     talentsObj?.role ||
     inferCharacterRole(row.class_name || '', talentsObj?.groups?.[0]?.trees || [])
-  const professions = Object.values(profObj).sort((a, b) => (b.skill || 0) - (a.skill || 0))
+  const professions = Object.values(profObj)
+    .map((p) => {
+      const { recipes, ...rest } = p || {}
+      return {
+        ...rest,
+        recipeCount: Array.isArray(recipes) ? recipes.length : Number(rest.recipeCount || 0),
+      }
+    })
+    .sort((a, b) => (b.skill || 0) - (a.skill || 0))
   return {
     name_key: row.name_key,
     display_name: row.display_name,
@@ -1162,7 +1172,7 @@ async function handleApi(request, env, ctx) {
     return json({ ok: true })
   }
 
-  // ---------- TABLÓN DE ANUNCIOS DE LA HERMANDAD (EVENTOS + PETICIONES C.O.D. -50%, 24HS) ----------
+  // ---------- TABLÓN DE ANUNCIOS DE LA HERMANDAD (EVENTOS + PETICIONES C.O.D. -50%) ----------
   if (path === '/api/board' && method === 'GET') {
     const nowIso = new Date().toISOString()
 
@@ -1175,13 +1185,14 @@ async function handleApi(request, env, ctx) {
         .catch(() => {}),
     )
 
-    const [postsRes, contribRes] = await Promise.all([
+    const [postsRes, contribRes, signupsRes] = await Promise.all([
       env.DB.prepare(
         `SELECT * FROM board_posts
          WHERE expires_at > ?
          ORDER BY
            CASE WHEN status = 'open' THEN 0 ELSE 1 END ASC,
            CASE WHEN type = 'event' THEN 0 ELSE 1 END ASC,
+           CASE WHEN type = 'event' AND event_date_iso != '' THEN event_date_iso ELSE created_at END ASC,
            created_at DESC
          LIMIT 40`,
       )
@@ -1196,6 +1207,15 @@ async function handleApi(request, env, ctx) {
         .bind(nowIso)
         .all()
         .catch(() => ({ results: [] })),
+      env.DB.prepare(
+        `SELECT s.* FROM board_event_signups s
+         JOIN board_posts p ON p.id = s.post_id
+         WHERE p.expires_at > ?
+         ORDER BY s.group_number ASC, s.created_at ASC`,
+      )
+        .bind(nowIso)
+        .all()
+        .catch(() => ({ results: [] })),
     ])
 
     const contribByPost = new Map()
@@ -1205,11 +1225,97 @@ async function handleApi(request, env, ctx) {
       contribByPost.set(c.post_id, list)
     }
 
-    const posts = (postsRes.results || []).map((p) => ({
-      ...p,
-      author_avatar: proxyBlizzardImageUrl(p.author_avatar || ''),
-      contributions: contribByPost.get(p.id) || [],
-    }))
+    const signupsByPost = new Map()
+    for (const s of signupsRes.results || []) {
+      const list = signupsByPost.get(s.post_id) || []
+      list.push({
+        ...s,
+        avatar_url: proxyBlizzardImageUrl(s.avatar_url || ''),
+        is_streaming: Boolean(s.is_streaming),
+      })
+      signupsByPost.set(s.post_id, list)
+    }
+
+    function enrichBoardPostItems(p) {
+      if (p.type !== 'request') {
+        return {
+          items: [],
+          total_ah_copper: 0,
+          total_cod_copper: 0,
+          remaining_ah_copper: 0,
+          remaining_cod_copper: 0,
+        }
+      }
+      let parsed = []
+      try {
+        const raw = JSON.parse(p.items_json || '[]')
+        if (Array.isArray(raw) && raw.length > 0) parsed = raw
+      } catch {
+        parsed = []
+      }
+      if (parsed.length === 0 && p.item_name) {
+        parsed = [
+          {
+            item_id: Number(p.item_id || 0),
+            item_name: p.item_name,
+            item_category: p.item_category || 'Recurso',
+            quantity_total: Math.max(1, Number(p.quantity_total || 1)),
+            quantity_delivered: Math.max(0, Number(p.quantity_delivered || 0)),
+            unit_ah_copper: Math.max(0, Number(p.unit_ah_copper || 0)),
+            unit_cod_copper: Math.max(0, Number(p.unit_cod_copper || 0)),
+          },
+        ]
+      }
+      let totalAh = 0
+      let totalCod = 0
+      let remAh = 0
+      let remCod = 0
+      const items = parsed.map((it) => {
+        const qtyTotal = Math.max(1, Math.floor(Number(it.quantity_total || 1)))
+        const qtyDel = Math.min(qtyTotal, Math.max(0, Math.floor(Number(it.quantity_delivered || 0))))
+        const qtyRem = Math.max(0, qtyTotal - qtyDel)
+        const uAh = Math.max(0, Math.round(Number(it.unit_ah_copper || 0)))
+        const uCod = Math.max(0, Math.round(Number(it.unit_cod_copper || 0)))
+        totalAh += uAh * qtyTotal
+        totalCod += uCod * qtyTotal
+        remAh += uAh * qtyRem
+        remCod += uCod * qtyRem
+        return {
+          item_id: Math.max(0, Math.floor(Number(it.item_id || 0))),
+          item_name: String(it.item_name || '').trim(),
+          item_category: String(it.item_category || 'Recurso').trim(),
+          quantity_total: qtyTotal,
+          quantity_delivered: qtyDel,
+          unit_ah_copper: uAh,
+          unit_cod_copper: uCod,
+        }
+      })
+      return {
+        items,
+        total_ah_copper: totalAh,
+        total_cod_copper: totalCod,
+        remaining_ah_copper: remAh,
+        remaining_cod_copper: remCod,
+      }
+    }
+
+    const posts = (postsRes.results || []).map((p) => {
+      let taggedCrafters
+      try {
+        taggedCrafters = JSON.parse(p.tagged_crafters_json || '[]')
+        if (!Array.isArray(taggedCrafters)) taggedCrafters = []
+      } catch {
+        taggedCrafters = []
+      }
+      return {
+        ...p,
+        ...enrichBoardPostItems(p),
+        author_avatar: proxyBlizzardImageUrl(p.author_avatar || ''),
+        tagged_crafters: taggedCrafters,
+        contributions: contribByPost.get(p.id) || [],
+        signups: signupsByPost.get(p.id) || [],
+      }
+    })
 
     return json({ posts, now: nowIso }, 200, { 'Cache-Control': 'no-store' })
   }
@@ -1240,7 +1346,6 @@ async function handleApi(request, env, ctx) {
 
     const nowMs = Date.now()
     const nowIso = new Date(nowMs).toISOString()
-    const expiresAt = new Date(nowMs + 24 * 60 * 60 * 1000).toISOString()
     const id = `board-${crypto.randomUUID()}`
 
     const authorName = String(user.main_character_name || user.username || 'Miembro Starbomb').trim()
@@ -1248,11 +1353,60 @@ async function handleApi(request, env, ctx) {
     if (type === 'event') {
       const title = String(body.title || '').trim().slice(0, 100)
       const description = String(body.description || '').trim().slice(0, 500)
-      const eventDateLabel = String(body.event_date_label || '').trim().slice(0, 60)
+      const eventDateRaw = String(body.event_date || '').trim()
+      const eventTimeRaw = String(body.event_time || '').trim()
+      const eventAtIsoRaw = String(body.event_at_iso || '').trim()
+      const eventExpiresIsoRaw = String(body.event_expires_iso || '').trim()
       const eventLocation = String(body.event_location || '').trim().slice(0, 90)
       if (title.length < 3) {
         return json({ error: 'El evento necesita un título (mínimo 3 caracteres).' }, 400)
       }
+
+      // Preferimos timestamps ISO UTC exactos enviados desde la zona horaria local del creador,
+      // para que cada espectador vea automáticamente el evento en su propia hora local.
+      let eventDateIso
+      let eventExpiresMs
+      let fallbackLabel
+
+      const parsedEventAt = eventAtIsoRaw ? new Date(eventAtIsoRaw) : null
+      const parsedExpiresAt = eventExpiresIsoRaw ? new Date(eventExpiresIsoRaw) : null
+
+      if (
+        parsedEventAt &&
+        Number.isFinite(parsedEventAt.getTime()) &&
+        parsedExpiresAt &&
+        Number.isFinite(parsedExpiresAt.getTime())
+      ) {
+        eventDateIso = parsedEventAt.toISOString()
+        eventExpiresMs = parsedExpiresAt.getTime()
+        // Limitar expiración a un máximo razonable (48h después de la hora del evento) para evitar abusos
+        const maxExpiresMs = parsedEventAt.getTime() + 48 * 60 * 60 * 1000
+        if (eventExpiresMs > maxExpiresMs) eventExpiresMs = maxExpiresMs
+        const dStr = eventDateRaw.match(/^(\d{4})-(\d{2})-(\d{2})$/)
+        fallbackLabel = dStr
+          ? `${dStr[3]}/${dStr[2]}${/^\d{2}:\d{2}$/.test(eventTimeRaw) ? ` · ${eventTimeRaw} hs` : ''}`
+          : eventDateIso.slice(0, 16).replace('T', ' ')
+      } else {
+        const dateMatch = eventDateRaw.match(/^(\d{4})-(\d{2})-(\d{2})$/)
+        if (!dateMatch) {
+          return json({ error: 'Elegí una fecha válida para el evento.' }, 400)
+        }
+        const year = Number(dateMatch[1])
+        const month = Number(dateMatch[2])
+        const day = Number(dateMatch[3])
+        const timeMatch = eventTimeRaw.match(/^(\d{2}):(\d{2})$/)
+        const h = timeMatch ? Number(timeMatch[1]) : 22
+        const min = timeMatch ? Number(timeMatch[2]) : 0
+        eventDateIso = new Date(Date.UTC(year, month - 1, day, h, min, 0)).toISOString()
+        eventExpiresMs = Date.UTC(year, month - 1, day + 1, 0, 0, 0)
+        fallbackLabel = `${String(day).padStart(2, '0')}/${String(month).padStart(2, '0')} · ${String(h).padStart(2, '0')}:${String(min).padStart(2, '0')} UTC`
+      }
+
+      if (!Number.isFinite(eventExpiresMs) || eventExpiresMs <= nowMs) {
+        return json({ error: 'La fecha del evento ya pasó. Elegí hoy o una fecha futura.' }, 400)
+      }
+      const expiresAt = new Date(eventExpiresMs).toISOString()
+      const eventDateLabel = String(body.event_date_label || '').trim().slice(0, 60) || fallbackLabel
 
       const trackedAuthor = await env.DB.prepare(
         'SELECT avatar_url FROM tracked_characters WHERE name_key = ?',
@@ -1264,8 +1418,8 @@ async function handleApi(request, env, ctx) {
 
       await env.DB.prepare(
         `INSERT INTO board_posts
-         (id, type, author_user_id, author_name, author_avatar, title, description, event_date_label, event_location, status, expires_at, created_at)
-         VALUES (?, 'event', ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)`,
+         (id, type, author_user_id, author_name, author_avatar, title, description, event_date_iso, event_date_label, event_location, status, expires_at, created_at)
+         VALUES (?, 'event', ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)`,
       )
         .bind(
           id,
@@ -1274,6 +1428,7 @@ async function handleApi(request, env, ctx) {
           resolvedAvatar,
           title,
           description,
+          eventDateIso,
           eventDateLabel,
           eventLocation,
           expiresAt,
@@ -1288,41 +1443,107 @@ async function handleApi(request, env, ctx) {
             ...created,
             author_avatar: proxyBlizzardImageUrl(created.author_avatar || ''),
             contributions: [],
+            signups: [],
           },
         },
         201,
       )
     }
 
-    // Tipo: Petición de recurso (Contra Reembolso -50% Hermandad)
-    const itemId = Math.max(0, Math.floor(Number(body.item_id) || 0))
-    const itemName = String(body.item_name || '').trim().slice(0, 80)
-    const itemCategory = String(body.item_category || '').trim().slice(0, 40)
-    const quantityTotal = Math.floor(Number(body.quantity_total) || 0)
+    // Tipo: Petición de recursos (1 o varios ítems · duración 24/48/72 hs · Contra Reembolso -50% Hermandad)
+    const allowedDurations = new Set([24, 48, 72])
+    const requestedDuration = Number(body.duration_hours)
+    const durationHours = allowedDurations.has(requestedDuration) ? requestedDuration : 24
+    const expiresAt = new Date(nowMs + durationHours * 60 * 60 * 1000).toISOString()
     const recipientCharacter =
       String(body.recipient_character || '').trim().slice(0, 40) || authorName
     const description = String(body.description || '').trim().slice(0, 280)
 
-    if (itemName.length < 2) {
-      return json({ error: 'Indicá qué recurso necesitás (mínimo 2 caracteres).' }, 400)
-    }
-    if (!Number.isFinite(quantityTotal) || quantityTotal < 1 || quantityTotal > 9999) {
-      return json({ error: 'La cantidad debe estar entre 1 y 9999 unidades.' }, 400)
-    }
+    const rawItems =
+      Array.isArray(body.items) && body.items.length > 0
+        ? body.items.slice(0, 15)
+        : [
+            {
+              item_id: body.item_id,
+              item_name: body.item_name,
+              item_category: body.item_category,
+              quantity_total: body.quantity_total,
+              unit_ah_copper: body.unit_ah_copper,
+              custom_price: body.custom_price,
+            },
+          ]
 
-    // Buscar precio real de Subasta en D1 si existe item_id; si no, usar la referencia recibida
-    let unitAhCopper = Math.max(0, Math.round(Number(body.unit_ah_copper) || 0))
-    if (itemId > 0 && !body.custom_price) {
-      const ahRow = await env.DB.prepare('SELECT price_copper FROM ah_prices WHERE item_id = ?')
-        .bind(itemId)
-        .first()
-        .catch(() => null)
-      if (ahRow && Number(ahRow.price_copper) > 0) {
-        unitAhCopper = Math.round(Number(ahRow.price_copper))
+    // Pre-cargar precios AH para todos los item_id de catálogo en una sola consulta
+    const catalogIds = [
+      ...new Set(
+        rawItems
+          .filter((it) => !it?.custom_price)
+          .map((it) => Math.max(0, Math.floor(Number(it?.item_id) || 0)))
+          .filter((idNum) => idNum > 0),
+      ),
+    ]
+    const ahById = new Map()
+    if (catalogIds.length > 0) {
+      const ph = catalogIds.map(() => '?').join(',')
+      const ahRes = await env.DB.prepare(
+        `SELECT item_id, price_copper FROM ah_prices WHERE item_id IN (${ph})`,
+      )
+        .bind(...catalogIds)
+        .all()
+        .catch(() => ({ results: [] }))
+      for (const r of ahRes.results || []) {
+        if (Number(r.price_copper) > 0) ahById.set(Number(r.item_id), Math.round(Number(r.price_copper)))
       }
     }
-    const unitCodCopper = unitAhCopper > 0 ? Math.max(1, Math.round(unitAhCopper * 0.5)) : 0
-    const title = `${quantityTotal} × ${itemName}`
+
+    const normalizedItems = []
+    for (const raw of rawItems) {
+      const iId = Math.max(0, Math.floor(Number(raw?.item_id) || 0))
+      const iName = String(raw?.item_name || '').trim().slice(0, 80)
+      const iCat = String(raw?.item_category || 'Recurso').trim().slice(0, 40)
+      const iQty = Math.floor(Number(raw?.quantity_total) || 0)
+      if (iName.length < 2) {
+        return json({ error: 'Cada recurso de la lista debe tener un nombre (mínimo 2 caracteres).' }, 400)
+      }
+      if (!Number.isFinite(iQty) || iQty < 1 || iQty > 9999) {
+        return json({ error: `La cantidad de "${iName}" debe estar entre 1 y 9999.` }, 400)
+      }
+      let uAh = Math.max(0, Math.round(Number(raw?.unit_ah_copper) || 0))
+      if (iId > 0 && !raw?.custom_price && ahById.has(iId)) {
+        uAh = ahById.get(iId)
+      }
+      const uCod = uAh > 0 ? Math.max(1, Math.round(uAh * 0.5)) : 0
+      normalizedItems.push({
+        item_id: iId,
+        item_name: iName,
+        item_category: iCat,
+        quantity_total: iQty,
+        quantity_delivered: 0,
+        unit_ah_copper: uAh,
+        unit_cod_copper: uCod,
+      })
+    }
+
+    const firstItem = normalizedItems[0]
+    const totalUnits = normalizedItems.reduce((acc, it) => acc + it.quantity_total, 0)
+    const totalAhCopper = normalizedItems.reduce(
+      (acc, it) => acc + it.unit_ah_copper * it.quantity_total,
+      0,
+    )
+    const totalCodCopper = normalizedItems.reduce(
+      (acc, it) => acc + it.unit_cod_copper * it.quantity_total,
+      0,
+    )
+    const title =
+      normalizedItems.length === 1
+        ? `${firstItem.quantity_total} × ${firstItem.item_name}`
+        : `Pedido de ${normalizedItems.length} recursos`
+    const summaryItemName =
+      normalizedItems.length === 1
+        ? firstItem.item_name
+        : normalizedItems.map((it) => `${it.quantity_total}× ${it.item_name}`).join(', ').slice(0, 140)
+    const summaryCategory =
+      normalizedItems.length === 1 ? firstItem.item_category : `${normalizedItems.length} recursos`
 
     const trackedRecipient = await env.DB.prepare(
       'SELECT avatar_url FROM tracked_characters WHERE name_key = ?',
@@ -1332,11 +1553,22 @@ async function handleApi(request, env, ctx) {
       .catch(() => null)
     const resolvedAvatar = sanitizeUrl(trackedRecipient?.avatar_url) || sanitizeUrl(user.avatar_url)
 
+    const taggedCrafters = Array.isArray(body.tagged_crafters)
+      ? body.tagged_crafters
+          .slice(0, 8)
+          .map((c) => {
+            const name = String(c?.name || c || '').trim().slice(0, 40)
+            const nameKey = normalizeCharacterKey(c?.name_key || name)
+            return name ? { name, name_key: nameKey } : null
+          })
+          .filter(Boolean)
+      : []
+
     await env.DB.prepare(
       `INSERT INTO board_posts
        (id, type, author_user_id, author_name, author_avatar, title, description, item_id, item_name, item_category,
-        quantity_total, quantity_delivered, unit_ah_copper, unit_cod_copper, recipient_character, status, expires_at, created_at)
-       VALUES (?, 'request', ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, 'open', ?, ?)`,
+        quantity_total, quantity_delivered, unit_ah_copper, unit_cod_copper, recipient_character, tagged_crafters_json, items_json, status, expires_at, created_at)
+       VALUES (?, 'request', ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, 'open', ?, ?)`,
     )
       .bind(
         id,
@@ -1345,13 +1577,15 @@ async function handleApi(request, env, ctx) {
         resolvedAvatar,
         title,
         description,
-        itemId,
-        itemName,
-        itemCategory,
-        quantityTotal,
-        unitAhCopper,
-        unitCodCopper,
+        normalizedItems.length === 1 ? firstItem.item_id : 0,
+        summaryItemName,
+        summaryCategory,
+        totalUnits,
+        normalizedItems.length === 1 ? firstItem.unit_ah_copper : 0,
+        normalizedItems.length === 1 ? firstItem.unit_cod_copper : 0,
         recipientCharacter,
+        JSON.stringify(taggedCrafters),
+        JSON.stringify(normalizedItems),
         expiresAt,
         nowIso,
       )
@@ -1362,8 +1596,15 @@ async function handleApi(request, env, ctx) {
       {
         post: {
           ...created,
+          items: normalizedItems,
+          total_ah_copper: totalAhCopper,
+          total_cod_copper: totalCodCopper,
+          remaining_ah_copper: totalAhCopper,
+          remaining_cod_copper: totalCodCopper,
           author_avatar: proxyBlizzardImageUrl(created.author_avatar || ''),
+          tagged_crafters: taggedCrafters,
           contributions: [],
+          signups: [],
         },
       },
       201,
@@ -1389,40 +1630,121 @@ async function handleApi(request, env, ctx) {
       return json({ error: 'Este anuncio es un evento, no una petición de recursos.' }, 400)
     }
     if (post.expires_at <= nowIso) {
-      return json({ error: 'Este anuncio ya expiró (superó las 24 hs).' }, 410)
+      return json({ error: 'Este anuncio ya expiró.' }, 410)
     }
     if (post.status === 'completed' || post.quantity_delivered >= post.quantity_total) {
       return json({ error: 'Esta petición ya fue entregada por completo.' }, 409)
     }
 
-    const remaining = Math.max(0, Number(post.quantity_total) - Number(post.quantity_delivered))
-    const qty = Math.floor(Number(body.quantity) || 0)
-    if (!Number.isFinite(qty) || qty < 1 || qty > remaining) {
-      return json(
-        { error: `Podés entregar entre 1 y ${remaining} unidades restantes.` },
-        400,
-      )
+    let postItems = []
+    try {
+      const parsed = JSON.parse(post.items_json || '[]')
+      if (Array.isArray(parsed) && parsed.length > 0) postItems = parsed
+    } catch {
+      postItems = []
+    }
+    if (postItems.length === 0) {
+      postItems = [
+        {
+          item_id: Number(post.item_id || 0),
+          item_name: post.item_name,
+          item_category: post.item_category || 'Recurso',
+          quantity_total: Math.max(1, Number(post.quantity_total || 1)),
+          quantity_delivered: Math.max(0, Number(post.quantity_delivered || 0)),
+          unit_ah_copper: Math.max(0, Number(post.unit_ah_copper || 0)),
+          unit_cod_copper: Math.max(0, Number(post.unit_cod_copper || 0)),
+        },
+      ]
+    }
+
+    let qty = 0
+    let codTotalCopper = 0
+    const deliveredParts = []
+
+    if (Array.isArray(body.deliveries) && body.deliveries.length > 0) {
+      for (const d of body.deliveries) {
+        const idx = Math.floor(Number(d?.index))
+        const dq = Math.floor(Number(d?.quantity) || 0)
+        if (!Number.isFinite(idx) || idx < 0 || idx >= postItems.length || dq <= 0) continue
+        const item = postItems[idx]
+        const rem = Math.max(0, Number(item.quantity_total) - Number(item.quantity_delivered || 0))
+        if (dq > rem) {
+          return json(
+            { error: `De "${item.item_name}" solo faltan ${rem} unidades.` },
+            400,
+          )
+        }
+        item.quantity_delivered = Number(item.quantity_delivered || 0) + dq
+        qty += dq
+        codTotalCopper += Math.max(0, Number(item.unit_cod_copper || 0)) * dq
+        deliveredParts.push(`${dq}× ${item.item_name}`)
+      }
+      if (qty < 1) {
+        return json({ error: 'Indicá al menos 1 unidad para entregar.' }, 400)
+      }
+    } else {
+      const remaining = Math.max(0, Number(post.quantity_total) - Number(post.quantity_delivered))
+      qty = Math.floor(Number(body.quantity) || 0)
+      if (!Number.isFinite(qty) || qty < 1 || qty > remaining) {
+        return json(
+          { error: `Podés entregar entre 1 y ${remaining} unidades restantes.` },
+          400,
+        )
+      }
+      // Distribuir sobre los ítems (si es 1 ítem, es directo)
+      let left = qty
+      for (const item of postItems) {
+        if (left <= 0) break
+        const rem = Math.max(0, Number(item.quantity_total) - Number(item.quantity_delivered || 0))
+        const take = Math.min(rem, left)
+        if (take > 0) {
+          item.quantity_delivered = Number(item.quantity_delivered || 0) + take
+          codTotalCopper += Math.max(0, Number(item.unit_cod_copper || 0)) * take
+          deliveredParts.push(`${take}× ${item.item_name}`)
+          left -= take
+        }
+      }
     }
 
     const contributorName =
       String(body.contributor_name || '').trim().slice(0, 40) ||
       String(user.main_character_name || user.username || 'Miembro Starbomb').trim()
-    const note = String(body.note || '').trim().slice(0, 140)
-    const codTotalCopper = Math.max(0, Number(post.unit_cod_copper || 0)) * qty
+    const userNote = String(body.note || '').trim().slice(0, 120)
+    const summaryNote =
+      postItems.length > 1
+        ? [deliveredParts.join(', '), userNote].filter(Boolean).join(' · ').slice(0, 220)
+        : userNote
 
-    // Actualización condicional atómica para evitar sobre-entrega concurrente
+    const newTotalDelivered = postItems.reduce(
+      (acc, it) => acc + Math.max(0, Number(it.quantity_delivered || 0)),
+      0,
+    )
+    const allCompleted = postItems.every(
+      (it) => Number(it.quantity_delivered || 0) >= Number(it.quantity_total || 1),
+    )
+
     const updateRes = await env.DB.prepare(
       `UPDATE board_posts
-       SET quantity_delivered = quantity_delivered + ?,
-           status = CASE WHEN quantity_delivered + ? >= quantity_total THEN 'completed' ELSE 'open' END,
-           completed_at = CASE WHEN quantity_delivered + ? >= quantity_total THEN ? ELSE completed_at END
+       SET quantity_delivered = ?,
+           items_json = ?,
+           status = ?,
+           completed_at = CASE WHEN ? = 'completed' THEN ? ELSE completed_at END
        WHERE id = ?
          AND type = 'request'
          AND status = 'open'
-         AND (quantity_total - quantity_delivered) >= ?
+         AND quantity_delivered = ?
          AND expires_at > ?`,
     )
-      .bind(qty, qty, qty, nowIso, postId, qty, nowIso)
+      .bind(
+        newTotalDelivered,
+        JSON.stringify(postItems),
+        allCompleted ? 'completed' : 'open',
+        allCompleted ? 'completed' : 'open',
+        nowIso,
+        postId,
+        Number(post.quantity_delivered || 0),
+        nowIso,
+      )
       .run()
 
     if (!updateRes?.meta?.changes) {
@@ -1438,7 +1760,7 @@ async function handleApi(request, env, ctx) {
        (id, post_id, contributor_user_id, contributor_name, quantity, cod_total_copper, note, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
     )
-      .bind(contribId, postId, user.id, contributorName, qty, codTotalCopper, note, nowIso)
+      .bind(contribId, postId, user.id, contributorName, qty, codTotalCopper, summaryNote, nowIso)
       .run()
 
     const [updatedPost, contribList] = await Promise.all([
@@ -1453,11 +1775,184 @@ async function handleApi(request, env, ctx) {
     return json({
       post: {
         ...updatedPost,
+        items: postItems,
         author_avatar: proxyBlizzardImageUrl(updatedPost.author_avatar || ''),
         contributions: contribList.results || [],
       },
       codTotalCopper,
       deliveredQty: qty,
+    })
+  }
+
+  const boardSignupMatch = path.match(/^\/api\/board\/([^/]+)\/signup$/)
+  if (boardSignupMatch && method === 'POST') {
+    const postId = decodeURIComponent(boardSignupMatch[1])
+    const user = await getAuthUser(request, env.DB)
+    if (!user) return json({ error: 'Iniciá sesión para participar en este evento.' }, 401)
+    if (!canWriteBooks(user)) {
+      return json({ error: 'Solo los Miembros aprobados pueden inscribirse a eventos.' }, 403)
+    }
+
+    const body = await readJson(request)
+    if (!body) return json({ error: 'Datos inválidos.' }, 400)
+
+    const nowIso = new Date().toISOString()
+    const post = await env.DB.prepare('SELECT * FROM board_posts WHERE id = ?').bind(postId).first()
+    if (!post) return json({ error: 'Evento no encontrado.' }, 404)
+    if (post.type !== 'event') {
+      return json({ error: 'Este anuncio no es un evento.' }, 400)
+    }
+    if (post.expires_at <= nowIso) {
+      return json({ error: 'Este evento ya cerró.' }, 410)
+    }
+
+    // Buscar personaje del miembro en tracked_characters para tomar automáticamente su rol, clase y retrato
+    const requestedChar = String(body.character_name || '').trim().slice(0, 40)
+    const fallbackName = String(user.main_character_name || user.username || 'Miembro Starbomb').trim()
+    let tracked = null
+    if (requestedChar) {
+      tracked = await env.DB.prepare(
+        'SELECT name_key, display_name, class_name, avatar_url, role FROM tracked_characters WHERE name_key = ?',
+      )
+        .bind(normalizeCharacterKey(requestedChar))
+        .first()
+        .catch(() => null)
+    }
+    if (!tracked) {
+      tracked = await env.DB.prepare(
+        `SELECT name_key, display_name, class_name, avatar_url, role
+         FROM tracked_characters
+         WHERE owner_user_id = ? OR name_key = ?
+         ORDER BY level DESC
+         LIMIT 1`,
+      )
+        .bind(user.id, normalizeCharacterKey(fallbackName))
+        .first()
+        .catch(() => null)
+    }
+
+    const validRoles = new Set(['tank', 'healer', 'dps'])
+    const groupCaps = { tank: 1, healer: 1, dps: 3 }
+
+    // Usa el rol elegido si fue enviado explícitamente (ej. off-spec), o el rol real de la Armería por defecto
+    const autoRole = tracked?.role && validRoles.has(tracked.role) ? tracked.role : ''
+    const requestedRole = validRoles.has(body.role) ? body.role : ''
+    const finalRole = requestedRole || autoRole || 'dps'
+    const finalCharName = tracked?.display_name || requestedChar || fallbackName
+    const finalCharKey = tracked?.name_key || normalizeCharacterKey(finalCharName)
+    const finalClassName = tracked?.class_name || ''
+    const finalAvatar = sanitizeUrl(tracked?.avatar_url) || sanitizeUrl(user.avatar_url)
+    const isStreaming = body.is_streaming === true || body.is_streaming === 1 || body.is_streaming === 'true' ? 1 : 0
+
+    // Contar cupos por grupo excluyendo una inscripción previa del mismo usuario (permite cambiar de grupo)
+    const { results: existingSignups } = await env.DB.prepare(
+      'SELECT user_id, role, group_number FROM board_event_signups WHERE post_id = ?',
+    )
+      .bind(postId)
+      .all()
+
+    const others = (existingSignups || []).filter((s) => s.user_id !== user.id)
+    const countRoleInGroup = (groupNum) =>
+      others.filter((s) => Number(s.group_number || 1) === groupNum && s.role === finalRole).length
+
+    const requestedGroup = Math.floor(Number(body.group_number) || 0)
+    const maxExistingGroup = others.reduce((acc, s) => Math.max(acc, Number(s.group_number || 1)), 1)
+    let assignedGroup
+
+    if (requestedGroup >= 1 && requestedGroup <= maxExistingGroup + 1) {
+      if (countRoleInGroup(requestedGroup) >= groupCaps[finalRole]) {
+        const roleEs = finalRole === 'tank' ? 'Tank' : finalRole === 'healer' ? 'Healer' : 'DPS'
+        return json(
+          {
+            error: `El Grupo ${requestedGroup} ya tiene completo el cupo de ${roleEs} (${groupCaps[finalRole]}/${groupCaps[finalRole]}). Elegí otro grupo con cupo.`,
+          },
+          409,
+        )
+      }
+      assignedGroup = requestedGroup
+    } else {
+      // Asignación automática: busca el primer grupo con cupo para el rol; si todos están llenos, crea uno nuevo
+      let found = 0
+      for (let g = 1; g <= maxExistingGroup; g += 1) {
+        if (countRoleInGroup(g) < groupCaps[finalRole]) {
+          found = g
+          break
+        }
+      }
+      assignedGroup = found || maxExistingGroup + 1
+    }
+
+    const signupId = `bsig-${crypto.randomUUID()}`
+    await env.DB.prepare(
+      `INSERT INTO board_event_signups
+       (id, post_id, user_id, character_name, character_key, class_name, avatar_url, role, group_number, is_streaming, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(post_id, user_id) DO UPDATE SET
+         character_name = excluded.character_name,
+         character_key = excluded.character_key,
+         class_name = excluded.class_name,
+         avatar_url = excluded.avatar_url,
+         role = excluded.role,
+         group_number = excluded.group_number,
+         is_streaming = excluded.is_streaming`,
+    )
+      .bind(
+        signupId,
+        postId,
+        user.id,
+        finalCharName,
+        finalCharKey,
+        finalClassName,
+        finalAvatar,
+        finalRole,
+        assignedGroup,
+        isStreaming,
+        nowIso,
+      )
+      .run()
+
+    const { results: updatedSignups } = await env.DB.prepare(
+      'SELECT * FROM board_event_signups WHERE post_id = ? ORDER BY group_number ASC, created_at ASC',
+    )
+      .bind(postId)
+      .all()
+
+    return json({
+      groupNumber: assignedGroup,
+      role: finalRole,
+      signups: (updatedSignups || []).map((s) => ({
+        ...s,
+        avatar_url: proxyBlizzardImageUrl(s.avatar_url || ''),
+        is_streaming: Boolean(s.is_streaming),
+      })),
+    })
+  }
+
+  if (boardSignupMatch && method === 'DELETE') {
+    const postId = decodeURIComponent(boardSignupMatch[1])
+    const user = await getAuthUser(request, env.DB)
+    if (!user) return json({ error: 'Iniciá sesión.' }, 401)
+    if (!canWriteBooks(user)) return json({ error: 'Permiso insuficiente.' }, 403)
+
+    await env.DB.prepare(
+      'DELETE FROM board_event_signups WHERE post_id = ? AND user_id = ?',
+    )
+      .bind(postId, user.id)
+      .run()
+
+    const { results: updatedSignups } = await env.DB.prepare(
+      'SELECT * FROM board_event_signups WHERE post_id = ? ORDER BY group_number ASC, created_at ASC',
+    )
+      .bind(postId)
+      .all()
+
+    return json({
+      ok: true,
+      signups: (updatedSignups || []).map((s) => ({
+        ...s,
+        avatar_url: proxyBlizzardImageUrl(s.avatar_url || ''),
+        is_streaming: Boolean(s.is_streaming),
+      })),
     })
   }
 
@@ -1473,6 +1968,7 @@ async function handleApi(request, env, ctx) {
       return json({ error: 'Solo el autor o un Oficial puede retirar este anuncio.' }, 403)
     }
 
+    await env.DB.prepare('DELETE FROM board_event_signups WHERE post_id = ?').bind(postId).run()
     await env.DB.prepare('DELETE FROM board_contributions WHERE post_id = ?').bind(postId).run()
     await env.DB.prepare('DELETE FROM board_posts WHERE id = ?').bind(postId).run()
     return json({ ok: true })
@@ -1996,6 +2492,158 @@ async function handleApi(request, env, ctx) {
       },
       { maxAge: 120, swr: 300 },
     )
+  }
+
+  // ---------- RECETAS APRENDIDAS POR PROFESIÓN DE UN PERSONAJE (WOW FOREVER) ----------
+  const charRecipesMatch = path.match(/^\/api\/characters\/([^/]+)\/recipes$/)
+  if (charRecipesMatch && method === 'GET') {
+    const rawParam = decodeURIComponent(charRecipesMatch[1])
+    const nameKey = normalizeCharacterKey(rawParam)
+    const profFilter = String(url.searchParams.get('profession') || '').trim().toLowerCase()
+    if (!nameKey) return json({ error: 'Personaje inválido.' }, 400)
+
+    const trackedRow = await env.DB.prepare('SELECT * FROM tracked_characters WHERE name_key = ?')
+      .bind(nameKey)
+      .first()
+    if (!trackedRow) return json({ error: 'Personaje no encontrado en el roster.' }, 404)
+
+    let profObj
+    try {
+      profObj = JSON.parse(trackedRow.professions_json || '{}') || {}
+    } catch {
+      profObj = {}
+    }
+
+    const targetProfEntry = profFilter ? profObj[profFilter] : Object.values(profObj)[0]
+    const needsLiveFetch =
+      !targetProfEntry ||
+      !Array.isArray(targetProfEntry.recipes) ||
+      targetProfEntry.recipes.length === 0
+
+    if (needsLiveFetch && isBlizzardConfigured(env)) {
+      const slug =
+        trackedRow.blizzard_slug ||
+        normalizeCharacterKey(trackedRow.display_name || nameKey).replace(/\s+/g, '-')
+      const liveProfMap = await fetchCharacterProfessionsRecipes(env, slug).catch(() => null)
+      if (liveProfMap && Object.keys(liveProfMap).length > 0) {
+        const merged = { ...profObj }
+        for (const [k, v] of Object.entries(liveProfMap)) {
+          merged[k] = { ...(merged[k] || {}), ...v }
+        }
+        profObj = merged
+        await env.DB.prepare(
+          'UPDATE tracked_characters SET professions_json = ?, updated_at = ? WHERE name_key = ?',
+        )
+          .bind(JSON.stringify(profObj), new Date().toISOString(), trackedRow.name_key)
+          .run()
+          .catch(() => {})
+      }
+    }
+
+    const chosen = profFilter ? profObj[profFilter] : Object.values(profObj)[0]
+    if (!chosen) {
+      return json({
+        character: trackedRow.display_name,
+        profession: profFilter,
+        recipes: [],
+        total: 0,
+      })
+    }
+
+    const resolvedRecipes = await resolveRecipeCatalogEs(env, env.DB, chosen.recipes || [])
+    return jsonCached(
+      request,
+      {
+        character: trackedRow.display_name,
+        name_key: trackedRow.name_key,
+        profession: {
+          id: chosen.id,
+          name: chosen.name,
+          skill: chosen.skill,
+          maxSkill: chosen.maxSkill,
+        },
+        recipes: resolvedRecipes,
+        total: resolvedRecipes.length,
+      },
+      { maxAge: 300, swr: 900 },
+    )
+  }
+
+  // ---------- BUSCADOR: ¿QUIÉN TIENE ESTA RECETA APRENDIDA EN STARBOMB? ----------
+  if (path === '/api/crafters' && method === 'GET') {
+    const rawQ = String(url.searchParams.get('q') || '').trim()
+    const itemIdParam = Math.max(0, Math.floor(Number(url.searchParams.get('item_id')) || 0))
+    const qNorm = normalizeCharacterKey(rawQ)
+    if (!qNorm && !itemIdParam) {
+      return json({ crafters: [] })
+    }
+
+    const [trackedRes, catalogRes] = await Promise.all([
+      env.DB.prepare(
+        'SELECT name_key, display_name, class_name, avatar_url, professions_json FROM tracked_characters',
+      )
+        .all()
+        .catch(() => ({ results: [] })),
+      env.DB.prepare('SELECT recipe_id, name_es, crafted_item_id FROM recipe_catalog')
+        .all()
+        .catch(() => ({ results: [] })),
+    ])
+
+    const catalogById = new Map()
+    for (const c of catalogRes.results || []) {
+      catalogById.set(Number(c.recipe_id), {
+        name_es: c.name_es || '',
+        crafted_item_id: Number(c.crafted_item_id || 0),
+      })
+    }
+
+    const matches = []
+    const seenChar = new Set()
+
+    for (const row of trackedRes.results || []) {
+      let profObj
+      try {
+        profObj = JSON.parse(row.professions_json || '{}') || {}
+      } catch {
+        continue
+      }
+      for (const prof of Object.values(profObj)) {
+        if (!Array.isArray(prof?.recipes) || prof.recipes.length === 0) continue
+        for (const rec of prof.recipes) {
+          const rid = Number(rec?.id || 0)
+          const cat = catalogById.get(rid)
+          const nameEs = cat?.name_es || ''
+          const nameEn = String(rec?.name || '')
+          const craftedItemId = cat?.crafted_item_id || 0
+
+          const byItemId = itemIdParam > 0 && craftedItemId === itemIdParam
+          const byText =
+            qNorm.length >= 2 &&
+            (normalizeCharacterKey(nameEs).includes(qNorm) ||
+              normalizeCharacterKey(nameEn).includes(qNorm))
+
+          if (byItemId || byText) {
+            const dedupeKey = `${row.name_key}:${prof.id}`
+            if (seenChar.has(dedupeKey)) continue
+            seenChar.add(dedupeKey)
+            matches.push({
+              name: row.display_name,
+              name_key: row.name_key,
+              class_name: row.class_name || '',
+              avatar_url: proxyBlizzardImageUrl(row.avatar_url || ''),
+              profession_id: prof.id,
+              profession_name: prof.name,
+              recipe_id: rid,
+              recipe_name: nameEs || nameEn,
+              crafted_item_id: craftedItemId,
+            })
+            break
+          }
+        }
+      }
+    }
+
+    return json({ crafters: matches.slice(0, 15) }, 200, { 'Cache-Control': 'no-store' })
   }
 
   // ---------- FICHA UNIFICADA DE PERSONAJE (ARMERÍA + STATS + PROFESIONES + CRÓNICAS + LIBRO) ----------
@@ -2638,6 +3286,194 @@ async function handleApi(request, env, ctx) {
     }
     await env.DB.prepare('DELETE FROM addons WHERE id = ?').bind(id).run()
     return json({ ok: true })
+  }
+
+  // ---------- GREMIOS DE PRODUCCIÓN (LÍDERES Y MIEMBROS POR PROFESIÓN) ----------
+  const VALID_PROFESSION_GUILDS = new Set([
+    'alchemy',
+    'blacksmithing',
+    'tailoring',
+    'leatherworking',
+    'engineering',
+    'enchanting',
+    'cooking',
+    'firstaid',
+  ])
+
+  async function buildProfessionGuildsPayload(db) {
+    const [guildRes, trackedRes] = await Promise.all([
+      db
+        .prepare(
+          `SELECT profession_id, character_key, character_name, role, user_id, joined_at
+           FROM profession_guild_members
+           ORDER BY CASE WHEN role = 'leader' THEN 0 ELSE 1 END, joined_at ASC`,
+        )
+        .all()
+        .catch(() => ({ results: [] })),
+      db
+        .prepare(
+          `SELECT name_key, display_name, class_name, level, avatar_url, professions_json
+           FROM tracked_characters`,
+        )
+        .all()
+        .catch(() => ({ results: [] })),
+    ])
+
+    const trackedByKey = new Map()
+    for (const t of trackedRes.results || []) {
+      let profObj
+      try {
+        profObj = JSON.parse(t.professions_json || '{}') || {}
+      } catch {
+        profObj = {}
+      }
+      trackedByKey.set(t.name_key, {
+        display_name: t.display_name,
+        class_name: t.class_name || '',
+        level: Number(t.level || 0),
+        avatar_url: proxyBlizzardImageUrl(t.avatar_url || ''),
+        professions: profObj,
+      })
+    }
+
+    const guilds = {}
+    for (const pid of VALID_PROFESSION_GUILDS) {
+      guilds[pid] = { leaders: [], members: [] }
+    }
+
+    for (const row of guildRes.results || []) {
+      const bucket = guilds[row.profession_id]
+      if (!bucket) continue
+      const tracked = trackedByKey.get(row.character_key)
+      const profSkill = Number(tracked?.professions?.[row.profession_id]?.skill || 0)
+      const entry = {
+        character_key: row.character_key,
+        name: tracked?.display_name || row.character_name,
+        class_name: tracked?.class_name || '',
+        level: tracked?.level || 0,
+        avatar_url: tracked?.avatar_url || '',
+        skill: profSkill,
+        role: row.role === 'leader' ? 'leader' : 'member',
+        user_id: row.user_id || '',
+        joined_at: row.joined_at,
+      }
+      if (entry.role === 'leader') bucket.leaders.push(entry)
+      else bucket.members.push(entry)
+    }
+
+    return guilds
+  }
+
+  if (path === '/api/professions/guilds' && method === 'GET') {
+    const guilds = await buildProfessionGuildsPayload(env.DB)
+    return json({ guilds }, 200, { 'Cache-Control': 'no-store' })
+  }
+
+  const profGuildJoinMatch = path.match(/^\/api\/professions\/guilds\/([a-z]+)\/join$/)
+  if (profGuildJoinMatch && method === 'POST') {
+    const profId = profGuildJoinMatch[1]
+    if (!VALID_PROFESSION_GUILDS.has(profId)) {
+      return json({ error: 'Profesión de gremio inválida.' }, 400)
+    }
+    const user = await getAuthUser(request, env.DB)
+    if (!user) return json({ error: 'Iniciá sesión para sumarte a un gremio de profesión.' }, 401)
+    if (!canWriteBooks(user)) {
+      return json(
+        { error: 'Tu cuenta todavía no está habilitada como Miembro de Starbomb.' },
+        403,
+      )
+    }
+
+    const body = (await readJson(request)) || {}
+    const rawName = String(
+      body.character_name || user.main_character_name || user.username || '',
+    )
+      .trim()
+      .slice(0, 60)
+    const charKey = normalizeCharacterKey(rawName)
+    if (!charKey) {
+      return json({ error: 'Indicá el personaje con el que te querés sumar.' }, 400)
+    }
+
+    const tracked = await env.DB.prepare(
+      'SELECT name_key, display_name FROM tracked_characters WHERE name_key = ?',
+    )
+      .bind(charKey)
+      .first()
+    const canonicalName = tracked?.display_name || rawName
+
+    const existing = await env.DB.prepare(
+      'SELECT role FROM profession_guild_members WHERE profession_id = ? AND character_key = ?',
+    )
+      .bind(profId, charKey)
+      .first()
+
+    if (existing?.role === 'leader') {
+      // No degradar al líder; solo asociar user_id si estaba vacío
+      await env.DB.prepare(
+        `UPDATE profession_guild_members
+         SET user_id = CASE WHEN user_id = '' THEN ? ELSE user_id END
+         WHERE profession_id = ? AND character_key = ?`,
+      )
+        .bind(user.id, profId, charKey)
+        .run()
+    } else {
+      await env.DB.prepare(
+        `INSERT INTO profession_guild_members
+         (profession_id, character_key, character_name, role, user_id, joined_at)
+         VALUES (?, ?, ?, 'member', ?, datetime('now'))
+         ON CONFLICT(profession_id, character_key) DO UPDATE SET
+           character_name = excluded.character_name,
+           user_id = CASE WHEN profession_guild_members.user_id = '' THEN excluded.user_id ELSE profession_guild_members.user_id END`,
+      )
+        .bind(profId, charKey, canonicalName, user.id)
+        .run()
+    }
+
+    const guilds = await buildProfessionGuildsPayload(env.DB)
+    return json({ ok: true, character_name: canonicalName, guilds })
+  }
+
+  if (profGuildJoinMatch && method === 'DELETE') {
+    const profId = profGuildJoinMatch[1]
+    if (!VALID_PROFESSION_GUILDS.has(profId)) {
+      return json({ error: 'Profesión de gremio inválida.' }, 400)
+    }
+    const user = await getAuthUser(request, env.DB)
+    if (!user) return json({ error: 'Iniciá sesión.' }, 401)
+
+    const charKeyParam = normalizeCharacterKey(url.searchParams.get('character') || '')
+    if (charKeyParam) {
+      const existing = await env.DB.prepare(
+        'SELECT role, user_id FROM profession_guild_members WHERE profession_id = ? AND character_key = ?',
+      )
+        .bind(profId, charKeyParam)
+        .first()
+      if (!existing) return json({ error: 'No figurás en ese gremio.' }, 404)
+      if (existing.role === 'leader' && user.role !== 'admin') {
+        return json({ error: 'El líder del gremio no puede retirarse desde aquí.' }, 403)
+      }
+      const isMyMain =
+        normalizeCharacterKey(user.main_character_name || '') === charKeyParam
+      if (existing.user_id !== user.id && !isMyMain && user.role !== 'admin') {
+        return json({ error: 'Solo podés retirar tus propios personajes.' }, 403)
+      }
+      await env.DB.prepare(
+        'DELETE FROM profession_guild_members WHERE profession_id = ? AND character_key = ?',
+      )
+        .bind(profId, charKeyParam)
+        .run()
+    } else {
+      await env.DB.prepare(
+        `DELETE FROM profession_guild_members
+         WHERE profession_id = ? AND role = 'member' AND user_id = ?`,
+      )
+        .bind(profId, user.id)
+        .run()
+    }
+
+    const guilds = await buildProfessionGuildsPayload(env.DB)
+    return json({ ok: true, guilds })
   }
 
   // ---------- PROFESIONES & PRECIOS SUBASTA (WOW FOREVER EU-RP ALIANZA) ----------
