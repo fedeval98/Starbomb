@@ -107,6 +107,7 @@ function invalidateForMutation(path) {
   }
   if (path.startsWith('/api/gallery')) {
     deleteCacheByPrefix('/api/gallery')
+    deleteCacheByPrefix('/api/dungeons/ranking')
     return
   }
   if (path.startsWith('/api/board')) {

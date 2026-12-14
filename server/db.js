@@ -213,6 +213,28 @@ const SCHEMA_STATEMENTS = [
     reagents_json TEXT NOT NULL DEFAULT '[]',
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
   )`,
+  `CREATE TABLE IF NOT EXISTS book_reactions (
+    character_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    emote TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (character_id, user_id, emote),
+    FOREIGN KEY (character_id) REFERENCES characters(id) ON DELETE CASCADE,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_book_reactions_char ON book_reactions(character_id)`,
+  `CREATE TABLE IF NOT EXISTS chapter_reactions (
+    chapter_id TEXT NOT NULL,
+    character_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    emote TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (chapter_id, user_id, emote),
+    FOREIGN KEY (chapter_id) REFERENCES book_chapters(id) ON DELETE CASCADE,
+    FOREIGN KEY (character_id) REFERENCES characters(id) ON DELETE CASCADE,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_chapter_reactions_char ON chapter_reactions(character_id)`,
 ]
 
 let isolateDbReady = false
@@ -491,6 +513,160 @@ async function ensureBoardMultiItemsV7(db) {
   }
 }
 
+async function ensureBookReactionsV8(db) {
+  try {
+    const migrated = await db
+      .prepare("SELECT value FROM guild_meta WHERE key = 'schema_v8_book_reactions'")
+      .first()
+    if (migrated?.value === 'true') return
+  } catch {
+    // Continuar con creación idempotente
+  }
+  const ddls = [
+    `CREATE TABLE IF NOT EXISTS book_reactions (
+      character_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      emote TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      PRIMARY KEY (character_id, user_id, emote),
+      FOREIGN KEY (character_id) REFERENCES characters(id) ON DELETE CASCADE,
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    )`,
+    `CREATE INDEX IF NOT EXISTS idx_book_reactions_char ON book_reactions(character_id)`,
+  ]
+  for (const sql of ddls) {
+    try {
+      await db.prepare(sql).run()
+    } catch {
+      // Ya existe
+    }
+  }
+  try {
+    await db
+      .prepare("INSERT OR REPLACE INTO guild_meta (key, value) VALUES ('schema_v8_book_reactions', 'true')")
+      .run()
+  } catch {
+    // Ignorar si guild_meta aún no existe
+  }
+}
+
+async function ensureChapterReactionsV9(db) {
+  try {
+    const migrated = await db
+      .prepare("SELECT value FROM guild_meta WHERE key = 'schema_v9_chapter_reactions'")
+      .first()
+    if (migrated?.value === 'true') return
+  } catch {
+    // Continuar con creación idempotente
+  }
+  const ddls = [
+    `CREATE TABLE IF NOT EXISTS chapter_reactions (
+      chapter_id TEXT NOT NULL,
+      character_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      emote TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      PRIMARY KEY (chapter_id, user_id, emote),
+      FOREIGN KEY (chapter_id) REFERENCES book_chapters(id) ON DELETE CASCADE,
+      FOREIGN KEY (character_id) REFERENCES characters(id) ON DELETE CASCADE,
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    )`,
+    `CREATE INDEX IF NOT EXISTS idx_chapter_reactions_char ON chapter_reactions(character_id)`,
+  ]
+  for (const sql of ddls) {
+    try {
+      await db.prepare(sql).run()
+    } catch {
+      // Ya existe
+    }
+  }
+  try {
+    await db
+      .prepare("INSERT OR REPLACE INTO guild_meta (key, value) VALUES ('schema_v9_chapter_reactions', 'true')")
+      .run()
+  } catch {
+    // Ignorar si guild_meta aún no existe
+  }
+}
+
+async function ensureGalleryDungeonsV10(db) {
+  try {
+    const migrated = await db
+      .prepare("SELECT value FROM guild_meta WHERE key = 'schema_v10_gallery_dungeons'")
+      .first()
+    if (migrated?.value === 'true') return
+  } catch {
+    // Continuar con alteraciones idempotentes
+  }
+  const alters = [
+    "ALTER TABLE gallery_items ADD COLUMN entry_type TEXT NOT NULL DEFAULT 'image'",
+    "ALTER TABLE gallery_items ADD COLUMN dungeon_id TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE gallery_items ADD COLUMN dungeon_name TEXT NOT NULL DEFAULT ''",
+    'ALTER TABLE gallery_items ADD COLUMN clear_time_seconds INTEGER NOT NULL DEFAULT 0',
+    "ALTER TABLE gallery_items ADD COLUMN clear_time_label TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE gallery_items ADD COLUMN party_members_text TEXT NOT NULL DEFAULT ''",
+    'CREATE INDEX IF NOT EXISTS idx_gallery_dungeon_rank ON gallery_items(entry_type, dungeon_id, clear_time_seconds ASC)',
+  ]
+  for (const sql of alters) {
+    try {
+      await db.prepare(sql).run()
+    } catch {
+      // Columna o índice ya existente
+    }
+  }
+  try {
+    await db
+      .prepare(
+        "INSERT OR REPLACE INTO guild_meta (key, value) VALUES ('schema_v10_gallery_dungeons', 'true')",
+      )
+      .run()
+  } catch {
+    // Ignorar si guild_meta aún no existe
+  }
+}
+
+async function ensureMetricsV11(db) {
+  try {
+    const migrated = await db
+      .prepare("SELECT value FROM guild_meta WHERE key = 'schema_v11_metrics'")
+      .first()
+    if (migrated?.value === 'true') return
+  } catch {
+    // Continuar con creación idempotente
+  }
+  const ddls = [
+    `CREATE TABLE IF NOT EXISTS page_views (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      path TEXT NOT NULL,
+      route_name TEXT NOT NULL DEFAULT '',
+      visitor_hash TEXT NOT NULL,
+      user_id TEXT NOT NULL DEFAULT '',
+      device_type TEXT NOT NULL DEFAULT 'desktop',
+      country TEXT NOT NULL DEFAULT '',
+      referrer_host TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    )`,
+    'CREATE INDEX IF NOT EXISTS idx_page_views_created ON page_views(created_at DESC)',
+    'CREATE INDEX IF NOT EXISTS idx_page_views_path ON page_views(path, created_at DESC)',
+    'CREATE INDEX IF NOT EXISTS idx_page_views_visitor ON page_views(visitor_hash, created_at DESC)',
+    'CREATE INDEX IF NOT EXISTS idx_page_views_user ON page_views(user_id, created_at DESC)',
+  ]
+  for (const sql of ddls) {
+    try {
+      await db.prepare(sql).run()
+    } catch {
+      // Ya existe
+    }
+  }
+  try {
+    await db
+      .prepare("INSERT OR REPLACE INTO guild_meta (key, value) VALUES ('schema_v11_metrics', 'true')")
+      .run()
+  } catch {
+    // Ignorar si guild_meta aún no existe
+  }
+}
+
 export async function ensureDatabaseReady(db) {
   if (isolateDbReady) return
   // Verifica rápido si ya está inicializado para no repetir DDL en cada request
@@ -503,6 +679,10 @@ export async function ensureDatabaseReady(db) {
       await ensureRecipesV5(db)
       await ensureProfessionGuildsV6(db)
       await ensureBoardMultiItemsV7(db)
+      await ensureBookReactionsV8(db)
+      await ensureChapterReactionsV9(db)
+      await ensureGalleryDungeonsV10(db)
+      await ensureMetricsV11(db)
       isolateDbReady = true
       return
     }
@@ -1045,6 +1225,10 @@ export async function ensureDatabaseReady(db) {
 
   await ensureProfessionGuildsV6(db)
   await ensureBoardMultiItemsV7(db)
+  await ensureBookReactionsV8(db)
+  await ensureChapterReactionsV9(db)
+  await ensureGalleryDungeonsV10(db)
+  await ensureMetricsV11(db)
 
   await db
     .prepare("INSERT OR REPLACE INTO guild_meta (key, value) VALUES ('seeded_v1', 'true')")

@@ -1,8 +1,13 @@
 <script setup>
 import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
-import { ChevronLeft, ChevronRight, List } from 'lucide-vue-next'
+import { ChevronLeft, ChevronRight, List, Lock } from 'lucide-vue-next'
 import { apiFetch } from '@/lib/api'
-import { BOOK_SKINS, getBookSkin } from '@/lib/skins'
+import {
+  BASE_BOOK_SKINS,
+  PROFESSION_BOOK_SKINS,
+  getBookSkin,
+  isBookSkinUnlocked,
+} from '@/lib/skins'
 import { buildMentionIndex } from '@/lib/mentions'
 import {
   buildBookPages,
@@ -20,9 +25,14 @@ const props = defineProps({
   canSaveSkin: { type: Boolean, default: false },
   canEditChapters: { type: Boolean, default: false },
   savingSkin: { type: Boolean, default: false },
+  maxedProfessions: { type: Array, default: () => [] },
   enableKeyboardNav: { type: Boolean, default: false },
   fitViewport: { type: Boolean, default: false },
 })
+
+function isSkinUnlocked(skin) {
+  return isBookSkinUnlocked(skin, props.maxedProfessions)
+}
 
 const emit = defineEmits(['select-skin', 'edit-chapter', 'delete-chapter'])
 
@@ -204,45 +214,100 @@ defineExpose({ goToPage, jumpToChapter, activeChapter })
 
 <template>
   <div class="flex flex-col gap-3.5 lg:flex-row lg:items-stretch lg:gap-4">
-    <!-- Selector de Skin compacto para que entren los 6 skins sin cortarse en 1366x768 -->
+    <!-- Selector de Skin compacto: 6 clásicos + 11 de Maestría de Profesión (300/300) -->
     <aside
       v-if="showSkinSelector"
       aria-label="Selector de skin del libro"
-      class="grid shrink-0 grid-cols-3 gap-1 sm:grid-cols-6 lg:flex lg:w-24 lg:flex-col lg:items-center lg:justify-center lg:gap-1"
+      class="flex shrink-0 flex-col gap-2 lg:max-h-[560px] lg:w-28 lg:overflow-y-auto lg:pr-1"
     >
-      <div class="hidden text-center text-[10px] font-semibold tracking-wider text-[#b7c0d8] uppercase lg:mb-1 lg:block">
-        Skin
+      <div class="hidden text-center text-[10px] font-semibold tracking-wider text-[#b7c0d8] uppercase lg:block">
+        Clásicos
       </div>
 
-      <button
-        v-for="skin in BOOK_SKINS"
-        :key="skin.id"
-        type="button"
-        class="group flex flex-col items-center gap-1 rounded-xl px-1 py-1 transition lg:px-1.5"
-        :class="currentSkinId === skin.id ? 'bg-white/6' : 'opacity-80 hover:opacity-100'"
-        :aria-pressed="currentSkinId === skin.id"
-        :disabled="savingSkin"
-        @click="emit('select-skin', skin.id)"
-      >
-        <span
-          class="h-8 w-8 rounded-full transition-transform duration-200 group-hover:scale-105 xl:h-9 xl:w-9"
-          :style="{
-            background: skin.swatch,
-            boxShadow:
-              currentSkinId === skin.id
-                ? `0 0 0 2px #0c1120, 0 0 0 3.5px ${skin.ring}`
-                : '0 0 0 1px rgba(255,255,255,0.2)',
-          }"
-        />
-        <span
-          class="text-[10px] font-medium sm:text-[11px]"
-          :class="currentSkinId === skin.id ? 'text-[#ebd074]' : 'text-[#9da7c0]'"
+      <div class="grid grid-cols-3 gap-1 sm:grid-cols-6 lg:grid-cols-1">
+        <button
+          v-for="skin in BASE_BOOK_SKINS"
+          :key="skin.id"
+          type="button"
+          class="group flex flex-col items-center gap-1 rounded-xl px-1 py-1 transition lg:px-1.5"
+          :class="currentSkinId === skin.id ? 'bg-white/6' : 'opacity-80 hover:opacity-100'"
+          :aria-pressed="currentSkinId === skin.id"
+          :disabled="savingSkin"
+          @click="emit('select-skin', skin.id)"
         >
-          {{ skin.short }}
-        </span>
-      </button>
+          <span
+            class="h-8 w-8 rounded-full transition-transform duration-200 group-hover:scale-105 xl:h-9 xl:w-9"
+            :style="{
+              background: skin.swatch,
+              boxShadow:
+                currentSkinId === skin.id
+                  ? `0 0 0 2px #0c1120, 0 0 0 3.5px ${skin.ring}`
+                  : '0 0 0 1px rgba(255,255,255,0.2)',
+            }"
+          />
+          <span
+            class="text-[10px] font-medium sm:text-[11px]"
+            :class="currentSkinId === skin.id ? 'text-[#ebd074]' : 'text-[#9da7c0]'"
+          >
+            {{ skin.short }}
+          </span>
+        </button>
+      </div>
 
-      <span v-if="canSaveSkin && savingSkin" class="text-[10px] text-[#ebd074]">Guardando…</span>
+      <div class="border-t border-white/10 pt-2">
+        <div class="mb-1 text-center text-[9px] font-bold tracking-wider text-[#ebd074]/90 uppercase">
+          Maestría 300
+        </div>
+        <div class="grid grid-cols-3 gap-1 sm:grid-cols-6 lg:grid-cols-1">
+          <button
+            v-for="skin in PROFESSION_BOOK_SKINS"
+            :key="skin.id"
+            type="button"
+            class="group relative flex flex-col items-center gap-1 rounded-xl px-1 py-1 transition lg:px-1.5"
+            :class="
+              !isSkinUnlocked(skin)
+                ? 'cursor-not-allowed opacity-45'
+                : currentSkinId === skin.id
+                  ? 'bg-white/6'
+                  : 'opacity-85 hover:opacity-100'
+            "
+            :aria-pressed="currentSkinId === skin.id"
+            :disabled="savingSkin || !isSkinUnlocked(skin)"
+            :title="
+              isSkinUnlocked(skin)
+                ? `${skin.name} (${skin.requiresProfessionName} 300/300)`
+                : `Bloqueado · Llevá ${skin.requiresProfessionName} a 300/300 para desbloquear ${skin.name}`
+            "
+            @click="isSkinUnlocked(skin) && emit('select-skin', skin.id)"
+          >
+            <span
+              class="relative flex h-8 w-8 items-center justify-center rounded-full transition-transform duration-200"
+              :class="isSkinUnlocked(skin) ? 'group-hover:scale-105' : ''"
+              :style="{
+                background: skin.swatch,
+                boxShadow:
+                  currentSkinId === skin.id
+                    ? `0 0 0 2px #0c1120, 0 0 0 3.5px ${skin.ring}`
+                    : '0 0 0 1px rgba(255,255,255,0.2)',
+              }"
+            >
+              <Lock
+                v-if="!isSkinUnlocked(skin)"
+                class="h-3.5 w-3.5 text-white drop-shadow-[0_1px_2px_rgba(0,0,0,0.95)]"
+                aria-hidden="true"
+              />
+            </span>
+            <span
+              class="text-center text-[9px] leading-tight font-medium sm:text-[10px]"
+              :class="currentSkinId === skin.id ? 'text-[#ebd074]' : 'text-[#9da7c0]'"
+            >
+              {{ skin.requiresProfessionName }}
+            </span>
+          </button>
+        </div>
+      </div>
+
+      <span v-if="canSaveSkin && savingSkin" class="text-center text-[10px] text-[#ebd074]">Guardando…</span>
     </aside>
 
     <!-- Libro Paginado ajustado a la pantalla -->

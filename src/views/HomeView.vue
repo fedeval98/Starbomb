@@ -6,6 +6,7 @@ import { LOG_CATEGORIES, formatRelativeDate, getCategoryLabel } from '@/lib/skin
 import { characterSheetPath, parseChronicleBlocks, wowQualityPillClass } from '@/lib/wowhead'
 import { useAuthStore } from '@/stores/auth'
 import GuildBulletinBoard from '@/components/GuildBulletinBoard.vue'
+import DungeonSpeedrunRanking from '@/components/DungeonSpeedrunRanking.vue'
 
 const BookSpreadPreview = defineAsyncComponent(() => import('@/components/BookSpreadPreview.vue'))
 
@@ -127,6 +128,9 @@ onMounted(loadHome)
 
     <!-- 2DA VISTA: TABLÓN DE ANUNCIOS DE LA HERMANDAD (EVENTOS + PETICIONES C.O.D. -50%, 24HS) -->
     <GuildBulletinBoard />
+
+    <!-- RANKING DE MAZMORRAS POR TIEMPO -->
+    <DungeonSpeedrunRanking />
 
     <!-- SHOWCASE PRINCIPAL: Lector de Grimorios + Crónicas de Hermandad -->
     <section class="mx-auto max-w-7xl px-4 py-10 sm:px-6 lg:px-8">

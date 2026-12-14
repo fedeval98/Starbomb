@@ -17,14 +17,17 @@ import {
   Unlink,
   Search,
   Swords,
+  Lock,
 } from 'lucide-vue-next'
 import { apiFetch } from '@/lib/api'
 import {
+  BASE_BOOK_SKINS,
   BOOK_FORMATS,
-  BOOK_SKINS,
+  PROFESSION_BOOK_SKINS,
   WOW_RACES,
   getBookSkin,
   getClassesForRace,
+  isBookSkinUnlocked,
   matchAllianceRaceClass,
 } from '@/lib/skins'
 import { characterSheetPath, wowClassColorClass } from '@/lib/wowhead'
@@ -976,7 +979,7 @@ onMounted(loadMine)
                 </span>
                 <div class="grid grid-cols-3 gap-2 sm:grid-cols-6">
                   <button
-                    v-for="skin in BOOK_SKINS"
+                    v-for="skin in BASE_BOOK_SKINS"
                     :key="skin.id"
                     type="button"
                     :disabled="formLimitReached"
@@ -991,6 +994,54 @@ onMounted(loadMine)
                     <span class="h-7 w-7 rounded-full" :style="{ background: skin.swatch }" />
                     <span class="text-[10px] font-medium text-[#d6dcee]">{{ skin.short }}</span>
                   </button>
+                </div>
+
+                <div class="mt-3">
+                  <p class="mb-1.5 text-[10px] font-bold tracking-wider text-[#ebd074] uppercase">
+                    Maestría de Profesión (se desbloquean al 300/300)
+                  </p>
+                  <div class="grid grid-cols-3 gap-2 sm:grid-cols-4">
+                    <button
+                      v-for="skin in PROFESSION_BOOK_SKINS"
+                      :key="skin.id"
+                      type="button"
+                      :disabled="
+                        formLimitReached ||
+                        !isBookSkinUnlocked(skin, auth.user?.maxed_professions || [])
+                      "
+                      :title="
+                        isBookSkinUnlocked(skin, auth.user?.maxed_professions || [])
+                          ? `${skin.name} · Desbloqueada (${skin.requiresProfessionName} 300/300)`
+                          : `Bloqueada · Alcanzá el logro de ${skin.requiresProfessionName} al 300/300 para desbloquear`
+                      "
+                      class="flex flex-col items-center gap-1 rounded-xl border p-2 transition"
+                      :class="
+                        !isBookSkinUnlocked(skin, auth.user?.maxed_professions || [])
+                          ? 'cursor-not-allowed border-white/8 opacity-45'
+                          : form.book_skin === skin.id
+                            ? 'border-[#ebd074] bg-white/8'
+                            : 'border-white/10 opacity-80 hover:opacity-100'
+                      "
+                      @click="
+                        isBookSkinUnlocked(skin, auth.user?.maxed_professions || []) &&
+                          (form.book_skin = skin.id)
+                      "
+                    >
+                      <span
+                        class="relative flex h-7 w-7 items-center justify-center rounded-full"
+                        :style="{ background: skin.swatch }"
+                      >
+                        <Lock
+                          v-if="!isBookSkinUnlocked(skin, auth.user?.maxed_professions || [])"
+                          class="h-3.5 w-3.5 text-white drop-shadow-[0_1px_2px_rgba(0,0,0,0.95)]"
+                          aria-hidden="true"
+                        />
+                      </span>
+                      <span class="text-center text-[10px] leading-tight font-medium text-[#d6dcee]">
+                        {{ skin.requiresProfessionName }}
+                      </span>
+                    </button>
+                  </div>
                 </div>
               </div>
 

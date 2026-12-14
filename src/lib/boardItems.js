@@ -266,3 +266,91 @@ export function formatLocalEventDateTime(isoString, fallbackLabel = '', timeZone
   }
   return fallbackLabel || raw
 }
+
+export const EVENT_CATEGORIES = [
+  { id: 'MAZMORRA', label: 'MAZMORRA' },
+  { id: 'INICIACION', label: 'INICIACIÓN' },
+  { id: 'ROL', label: 'ROL' },
+  { id: 'REUNION', label: 'REUNIÓN' },
+  { id: 'RAID', label: 'RAID' },
+]
+
+export const WOW_CLASSIC_DUNGEONS = [
+  { id: 'rfc', name: 'Sima Ígnea', minLevel: 13, levelRange: '13–18' },
+  { id: 'wf-thanes', name: 'Salón de los Feudales', minLevel: 13, levelRange: '13–18', forever: true },
+  { id: 'dm', name: 'Las Minas de la Muerte', minLevel: 15, levelRange: '15–21' },
+  { id: 'wc', name: 'Cuevas de los Lamentos', minLevel: 15, levelRange: '15–25' },
+  { id: 'wf-lordaeron', name: 'Ruinas de Lordaeron', minLevel: 15, levelRange: '15–20', forever: true },
+  { id: 'sfk', name: 'Castillo de Colmillo Oscuro', minLevel: 18, levelRange: '18–26' },
+  { id: 'bfd', name: 'Cavernas de Brazanegra', minLevel: 20, levelRange: '20–30' },
+  { id: 'stock', name: 'Las Mazmorras de Ventormenta', minLevel: 22, levelRange: '22–30' },
+  { id: 'gnomer', name: 'Gnomeregan', minLevel: 24, levelRange: '24–34' },
+  { id: 'rfk', name: 'Horado Rajacieno', minLevel: 25, levelRange: '25–35' },
+  { id: 'sm-gy', name: 'Monasterio Escarlata — Cementerio', minLevel: 26, levelRange: '26–36' },
+  { id: 'wf-wetlands', name: 'Excavación: Los Humedales', minLevel: 26, levelRange: '26–34', forever: true },
+  { id: 'wf-dalaran', name: 'Ciudad de Dalaran', minLevel: 28, levelRange: '28–33', forever: true },
+  { id: 'sm-lib', name: 'Monasterio Escarlata — Biblioteca', minLevel: 29, levelRange: '29–39' },
+  { id: 'sm-arm', name: 'Monasterio Escarlata — Armería', minLevel: 32, levelRange: '32–42' },
+  { id: 'sm-cath', name: 'Monasterio Escarlata — Catedral', minLevel: 35, levelRange: '35–45' },
+  { id: 'rfd', name: 'Zahúrda Rajacieno', minLevel: 35, levelRange: '35–45' },
+  { id: 'ulda', name: 'Uldaman', minLevel: 35, levelRange: '35–45' },
+  { id: 'wf-drowned', name: 'La Ciudad Sumergida', minLevel: 35, levelRange: '35–40', forever: true },
+  { id: 'wf-kroldok', name: "Bastión Krol'dok", minLevel: 40, levelRange: '40–48', forever: true },
+  { id: 'zf', name: "Zul'Farrak", minLevel: 42, levelRange: '42–50' },
+  { id: 'mara', name: 'Maraudon', minLevel: 45, levelRange: '45–55' },
+  { id: 'st', name: "Templo de Atal'Hakkar (Templo Sumergido)", minLevel: 45, levelRange: '45–55' },
+  { id: 'brd', name: 'Profundidades de Roca Negra', minLevel: 48, levelRange: '48–60' },
+  { id: 'wf-alcaz', name: 'Prisión de Alcaz', minLevel: 48, levelRange: '48–53', forever: true },
+  { id: 'lbrs', name: 'Cumbre de Roca Negra Inferior (LBRS)', minLevel: 55, levelRange: '55–60' },
+  { id: 'ubrs', name: 'Cumbre de Roca Negra Superior (UBRS)', minLevel: 55, levelRange: '55–60' },
+  { id: 'dme', name: 'La Masacre — Este', minLevel: 55, levelRange: '55–60' },
+  { id: 'wf-blackmaw', name: 'Bastión Faucenegra', minLevel: 55, levelRange: '55–60', forever: true },
+  { id: 'dmw', name: 'La Masacre — Oeste', minLevel: 56, levelRange: '56–60' },
+  { id: 'dmn', name: 'La Masacre — Norte (Tributo)', minLevel: 56, levelRange: '56–60' },
+  { id: 'scholo', name: 'Scholomance', minLevel: 56, levelRange: '56–60' },
+  { id: 'strat', name: 'Stratholme', minLevel: 56, levelRange: '56–60' },
+  { id: 'wf-creator', name: 'El Bancal del Creador', minLevel: 58, levelRange: '58–60', forever: true },
+]
+
+export const WOW_CLASSIC_RAIDS = [
+  { id: 'ony', name: 'Guarida de Onyxia', minLevel: 60, levelRange: '60 · 40j' },
+  { id: 'mc', name: 'Núcleo de Magma', minLevel: 60, levelRange: '60 · 40j' },
+  { id: 'zg', name: "Zul'Gurub", minLevel: 60, levelRange: '60 · 20j' },
+  { id: 'bwl', name: 'Guarida de Alanegra', minLevel: 60, levelRange: '60 · 40j' },
+  { id: 'aq20', name: "Ruinas de Ahn'Qiraj (AQ20)", minLevel: 60, levelRange: '60 · 20j' },
+  { id: 'aq40', name: "Templo de Ahn'Qiraj (AQ40)", minLevel: 60, levelRange: '60 · 40j' },
+  { id: 'naxx', name: 'Naxxramas', minLevel: 60, levelRange: '60 · 40j' },
+]
+
+export function parseEventCategoryTitle(rawTitle = '') {
+  const trimmed = String(rawTitle || '').trim()
+  const match = trimmed.match(/^\[([A-ZÁÉÍÓÚÑ]+)\]\s*(.*)$/i)
+  if (!match) return { category: '', title: trimmed }
+  const normCat = match[1]
+    .toUpperCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+  const valid = EVENT_CATEGORIES.find((c) => c.id === normCat)
+  if (!valid) return { category: '', title: trimmed }
+  return { category: valid.id, title: match[2].trim() }
+}
+
+export function formatEventCategoryTitle(category, title) {
+  const cleanTitle = String(title || '').trim()
+  const catObj = EVENT_CATEGORIES.find((c) => c.id === category)
+  if (!catObj) return cleanTitle
+  const stripped = parseEventCategoryTitle(cleanTitle).title || cleanTitle
+  return `[${catObj.id}] ${stripped}`.slice(0, 100)
+}
+
+export function applyMinLevelRequirement(description = '', minLevel = 0) {
+  const lvl = Number(minLevel || 0)
+  if (!Number.isFinite(lvl) || lvl <= 0) return String(description || '')
+  const prefix = `Nivel mínimo: ${lvl}`
+  const current = String(description || '').trim()
+  if (!current) return prefix
+  if (/^Nivel(?:\s+m[ií]nimo)?(?:\s+requerido)?\s*:?\s*\d+/i.test(current)) {
+    return current.replace(/^Nivel(?:\s+m[ií]nimo)?(?:\s+requerido)?\s*:?\s*\d+/i, prefix)
+  }
+  return `${prefix}\n${current}`.slice(0, 500)
+}

@@ -25,7 +25,7 @@ export const useAuthStore = defineStore('auth', () => {
   async function fetchMe() {
     loading.value = true
     try {
-      const data = await apiFetch('/api/auth/me')
+      const data = await apiFetch('/api/auth/me', { force: true })
       user.value = data.user || null
       characterCount.value = data.characterCount || 0
       maxCharacters.value = data.maxCharacters || 10

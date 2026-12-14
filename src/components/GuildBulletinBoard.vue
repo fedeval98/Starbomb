@@ -8,6 +8,7 @@ import {
   Plus,
   Check,
   Clock,
+  Pencil,
   Trash2,
   X,
   Mail,
@@ -19,19 +20,32 @@ import {
   Radio,
   UserPlus,
   UserMinus,
+  Hammer,
 } from 'lucide-vue-next'
 import { apiFetch } from '@/lib/api'
 import {
   BOARD_DURATION_OPTIONS,
   BOARD_ITEMS,
+  EVENT_CATEGORIES,
   EVENT_GROUP_CAPS,
+  WOW_CLASSIC_DUNGEONS,
+  WOW_CLASSIC_RAIDS,
+  applyMinLevelRequirement,
   buildEventGroups,
   buildLocalEventTimestamps,
   computeGuildCodPricing,
+  formatEventCategoryTitle,
   formatLocalEventDateTime,
   formatTimeRemaining,
+  parseEventCategoryTitle,
 } from '@/lib/boardItems'
-import { characterSheetPath, wowClassColorClass, wowheadItemUrl } from '@/lib/wowhead'
+import {
+  characterSheetPath,
+  wowClassColorClass,
+  wowheadItemUrl,
+  wowheadSpellUrl,
+} from '@/lib/wowhead'
+import { CRAFTING_PROFESSIONS, REAGENTS } from '@/lib/professions/recipes'
 import { useAuthStore } from '@/stores/auth'
 import WowMoney from '@/components/WowMoney.vue'
 import WowRoleBadge from '@/components/WowRoleBadge.vue'
@@ -54,8 +68,18 @@ const statusMessage = ref('')
 const activeFilter = ref('all') // 'all' | 'event' | 'request'
 const nowMs = ref(Date.now())
 
-// Modal: Nueva Petición de Recursos (lista multi-ítem · 24 / 48 / 72 hs)
+// Modal: Nueva / Editar Petición de Recursos o Fabricaciones (lista multi-ítem · 24 / 48 / 72 hs)
 const showRequestModal = ref(false)
+const editingRequestId = ref('')
+const requestCatalogMode = ref('resources') // 'resources' | 'crafts'
+const guildRecipesOnly = ref(true)
+const guildCraftRecipes = ref([])
+const loadingGuildCrafts = ref(false)
+const guildCraftsLoaded = ref(false)
+const craftProfFilter = ref('all')
+const craftCrafterFilter = ref('') // name_key de la persona seleccionada en el doble filtro
+const craftArchive = ref(null)
+const loadingCraftArchive = ref(false)
 const itemSearch = ref('')
 const selectedCatalogItem = ref(BOARD_ITEMS[0])
 const customItemMode = ref(false)
@@ -63,6 +87,7 @@ const manualPriceOverride = ref(false)
 const requestItems = ref([])
 const requestForm = ref({
   item_id: BOARD_ITEMS[0].id,
+  spell_id: 0,
   item_name: BOARD_ITEMS[0].name,
   item_category: BOARD_ITEMS[0].category,
   quantity_total: 20,
@@ -75,9 +100,180 @@ const requestForm = ref({
 })
 const submittingRequest = ref(false)
 
-// Modal: Nuevo Evento Oficial (sin límite artificial de 24h; cierra a las 00:00 del día siguiente)
+async function ensureCraftArchive() {
+  if (craftArchive.value || loadingCraftArchive.value) return
+  loadingCraftArchive.value = true
+  try {
+    const mod = await import('@/lib/professions/recipeArchive')
+    craftArchive.value = {
+      recipes: mod.ARCHIVE_RECIPES || [],
+      reagents: mod.ARCHIVE_REAGENTS || {},
+      esMxBySpell: mod.ESMX_SPELL_NAMES || {},
+      slaMap: mod.SLA_RECIPE_MAP || {},
+    }
+  } catch {
+    craftArchive.value = { recipes: [], reagents: {}, esMxBySpell: {}, slaMap: {} }
+  } finally {
+    loadingCraftArchive.value = false
+  }
+}
+
+function estimateCraftAhCopper(recipe) {
+  let total = 0
+  const extraReagents = craftArchive.value?.reagents || {}
+  for (const [matId, qty] of recipe?.mats || []) {
+    const meta = REAGENTS[matId] || extraReagents[matId]
+    let unit
+    if (meta?.vendor) {
+      unit = meta.defaultPrice
+    } else {
+      const live = Number(ahPrices.value?.[matId] || 0)
+      unit = live > 0 ? live : Number(meta?.defaultPrice || 100)
+    }
+    total += unit * Math.max(1, Number(qty || 1))
+  }
+  return Math.max(0, Math.round(total))
+}
+
+function catalogItemTooltipUrl(item) {
+  if (!item) return ''
+  const itemId = Number(item.item_id ?? item.craftedItemId ?? item.id ?? 0)
+  if (itemId > 0) return wowheadItemUrl(itemId)
+  const spellId = Number(item.spell_id ?? item.spellId ?? 0)
+  if (spellId > 0) return wowheadSpellUrl(spellId)
+  return ''
+}
+
+function postItemTooltipUrl(post) {
+  if (!post) return ''
+  if (Number(post.item_id || 0) > 0) return wowheadItemUrl(post.item_id)
+  const firstSpell = Number(post.items?.[0]?.spell_id || 0)
+  if (firstSpell > 0) return wowheadSpellUrl(firstSpell)
+  return ''
+}
+
+async function loadGuildCraftRecipes() {
+  if (guildCraftsLoaded.value || loadingGuildCrafts.value) return
+  loadingGuildCrafts.value = true
+  try {
+    const data = await apiFetch('/api/guild-recipes')
+    guildCraftRecipes.value = Array.isArray(data?.recipes) ? data.recipes : []
+    guildCraftsLoaded.value = true
+  } catch {
+    guildCraftRecipes.value = []
+  } finally {
+    loadingGuildCrafts.value = false
+  }
+}
+
+// Lista de personas disponibles para el doble filtro (solo quienes tienen recetas en la profesión elegida)
+const craftPersonOptions = computed(() => {
+  const byKey = new Map()
+  for (const rec of guildCraftRecipes.value) {
+    if (craftProfFilter.value !== 'all' && rec.profession_id !== craftProfFilter.value) continue
+    for (const c of rec.crafters || []) {
+      const k = normalizeNameKey(c.name_key || c.name)
+      if (!k) continue
+      const existing = byKey.get(k)
+      if (existing) {
+        existing.recipeCount += 1
+      } else {
+        byKey.set(k, {
+          name: c.name,
+          name_key: k,
+          class_name: c.class_name || '',
+          recipeCount: 1,
+        })
+      }
+    }
+  }
+  return Array.from(byKey.values()).sort(
+    (a, b) => b.recipeCount - a.recipeCount || a.name.localeCompare(b.name, 'es'),
+  )
+})
+
+watch(craftProfFilter, () => {
+  if (
+    craftCrafterFilter.value &&
+    !craftPersonOptions.value.some((p) => p.name_key === craftCrafterFilter.value)
+  ) {
+    craftCrafterFilter.value = ''
+  }
+})
+
+// Verifica si la persona seleccionada en el doble filtro posee la receta/fabricación elegida actualmente
+const selectedPersonRecipeStatus = computed(() => {
+  const personKey = normalizeNameKey(craftCrafterFilter.value)
+  if (!personKey || requestCatalogMode.value !== 'crafts') {
+    return { active: false, hasRecipe: true, personName: '' }
+  }
+  const personObj = craftPersonOptions.value.find((p) => p.name_key === personKey)
+  const personName = personObj?.name || craftCrafterFilter.value
+  const current = selectedCatalogItem.value
+  if (!current || !current.isCraft || customItemMode.value) {
+    return { active: false, hasRecipe: true, personName }
+  }
+
+  // Chequear primero si el item ya trae su lista exacta de crafters
+  if (Array.isArray(current.crafters)) {
+    const has = current.crafters.some(
+      (c) => normalizeNameKey(c.name_key || c.name) === personKey,
+    )
+    return { active: true, hasRecipe: has, personName }
+  }
+
+  // Si viene del catálogo global (+2.100), cruzar contra guildCraftRecipes por item_id / spellId / nombre
+  const slaMap = craftArchive.value?.slaMap || {}
+  const curName = normalizeNameKey(current.name)
+  const curId = Number(current.id || 0)
+  const curSpell = Number(current.spellId || 0)
+
+  const has = guildCraftRecipes.value.some((rec) => {
+    const knows = (rec.crafters || []).some(
+      (c) => normalizeNameKey(c.name_key || c.name) === personKey,
+    )
+    if (!knows) return false
+    const sla = rec.recipe_id > 0 ? slaMap[rec.recipe_id] : null
+    const recItemId = Number(sla?.[2] || rec.item_id || 0)
+    const recSpellId = Number(sla?.[3] || 0)
+    const recName = normalizeNameKey(sla?.[0] || rec.name)
+    if (curId > 0 && recItemId === curId) return true
+    if (curSpell > 0 && recSpellId === curSpell) return true
+    return Boolean(curName && recName === curName)
+  })
+  return { active: true, hasRecipe: has, personName }
+})
+
+function handleCraftCrafterFilterChange(nextKey) {
+  craftCrafterFilter.value = nextKey
+  if (!nextKey) return
+  const personObj = craftPersonOptions.value.find((p) => p.name_key === nextKey)
+  if (!personObj) return
+  if (selectedPersonRecipeStatus.value.active && selectedPersonRecipeStatus.value.hasRecipe) {
+    if (!isCrafterTagged(personObj.name_key)) {
+      toggleTaggedCrafter({ name: personObj.name, name_key: personObj.name_key })
+    }
+  }
+}
+
+function switchRequestCatalogMode(nextMode) {
+  requestCatalogMode.value = nextMode
+  itemSearch.value = ''
+  if (nextMode === 'crafts') {
+    loadGuildCraftRecipes()
+    ensureCraftArchive()
+    if (Object.keys(allRosterByKey.value || {}).length === 0) {
+      loadMyRosterChars()
+    }
+  }
+}
+
+// Modal: Nuevo / Editar Evento Oficial (sin límite artificial de 24h; cierra a las 00:00 del día siguiente)
 const showEventModal = ref(false)
+const editingEventId = ref('')
 const eventForm = ref({
+  category: 'MAZMORRA',
+  instance_id: '',
   title: '',
   event_date: '',
   event_time: '22:00',
@@ -85,6 +281,16 @@ const eventForm = ref({
   description: '',
 })
 const submittingEvent = ref(false)
+
+const eventInstanceOptions = computed(() => {
+  if (eventForm.value.category === 'MAZMORRA') return WOW_CLASSIC_DUNGEONS
+  if (eventForm.value.category === 'RAID') return WOW_CLASSIC_RAIDS
+  return []
+})
+
+const eventTitlePreview = computed(() =>
+  formatEventCategoryTitle(eventForm.value.category, eventForm.value.title),
+)
 
 // Modal: Participar en Evento (rol automático + ¿stream? + selección de grupo 1T/3D/1H)
 const signupTarget = ref(null)
@@ -123,13 +329,155 @@ const filteredCatalogItems = computed(() => {
     .toLowerCase()
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
-  if (!q) return BOARD_ITEMS.slice(0, 12)
+  const tokens = q.split(/\s+/).filter(Boolean)
+
+  if (requestCatalogMode.value === 'crafts') {
+    const profById = new Map(CRAFTING_PROFESSIONS.map((p) => [p.id, p]))
+    const esMxMap = craftArchive.value?.esMxBySpell || {}
+
+    // Índice auxiliar local por craftedItemId y nombre normalizado para enriquecer con spellId, alias esMX y costo estimado
+    const localMetaByItemId = new Map()
+    const localMetaByName = new Map()
+    const normSimple = (s) =>
+      String(s || '')
+        .toLowerCase()
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .trim()
+    for (const prof of CRAFTING_PROFESSIONS) {
+      for (const r of prof.recipes || []) {
+        if (r.craftedItemId > 0 && !localMetaByItemId.has(r.craftedItemId)) {
+          localMetaByItemId.set(r.craftedItemId, r)
+        }
+        const nk = normSimple(r.name)
+        if (nk && !localMetaByName.has(nk)) localMetaByName.set(nk, r)
+      }
+    }
+    if (craftArchive.value?.recipes?.length) {
+      for (const r of craftArchive.value.recipes) {
+        if (r.craftedItemId > 0 && !localMetaByItemId.has(r.craftedItemId)) {
+          localMetaByItemId.set(r.craftedItemId, r)
+        }
+        const nk = normSimple(r.name)
+        if (nk && !localMetaByName.has(nk)) localMetaByName.set(nk, r)
+      }
+    }
+
+    // MODO POR DEFECTO: solo recetas realmente aprendidas por miembros de Starbomb
+    if (guildRecipesOnly.value) {
+      const slaMap = craftArchive.value?.slaMap || {}
+      const filterPersonKey = normalizeNameKey(craftCrafterFilter.value)
+      const results = []
+      for (const rec of guildCraftRecipes.value) {
+        if (craftProfFilter.value !== 'all' && rec.profession_id !== craftProfFilter.value) {
+          continue
+        }
+        if (
+          filterPersonKey &&
+          !(rec.crafters || []).some(
+            (c) => normalizeNameKey(c.name_key || c.name) === filterPersonKey,
+          )
+        ) {
+          continue
+        }
+        // Traducir 100% de las recetas usando SLA_RECIPE_MAP (Blizzard recipe_id -> [esES, esMX, craftedItemId, spellId])
+        const slaEntry = rec.recipe_id > 0 ? slaMap[rec.recipe_id] : null
+        const displayName = String(slaEntry?.[0] || rec.name || '').trim()
+        const resolvedItemId = Number(slaEntry?.[2] || rec.item_id || 0)
+        const resolvedSpellId = Number(slaEntry?.[3] || 0)
+        const localRec =
+          (resolvedItemId > 0 ? localMetaByItemId.get(resolvedItemId) : null) ||
+          localMetaByName.get(normSimple(displayName)) ||
+          null
+        const spellId = resolvedSpellId || Number(localRec?.spellId || 0)
+        const nameMx =
+          slaEntry?.[1] || localRec?.nameMx || (spellId ? esMxMap[spellId] : '') || ''
+        const crafterNames = (rec.crafters || []).map((c) => c.name).join(' ')
+
+        if (tokens.length > 0) {
+          const hay = normSimple(
+            `${displayName} ${nameMx} ${rec.name} ${rec.profession_name} ${crafterNames}`,
+          )
+          if (!tokens.every((t) => hay.includes(t))) continue
+        }
+
+        results.push({
+          id: Number(resolvedItemId || localRec?.craftedItemId || 0),
+          spellId,
+          key: `guild-craft-${rec.profession_id}-${rec.recipe_id || displayName}`,
+          name: displayName,
+          nameMx: nameMx && nameMx.toLowerCase() !== displayName.toLowerCase() ? nameMx : '',
+          category: rec.profession_name || 'Fabricación',
+          isCraft: true,
+          crafters: (rec.crafters || []).map((c) => ({
+            ...c,
+            recipe_name: displayName,
+          })),
+          defaultPrice: localRec ? estimateCraftAhCopper(localRec) : 0,
+        })
+        if (results.length >= 24) break
+      }
+      return results
+    }
+
+    const results = []
+    const seen = new Set()
+
+    const pushRecipe = (prof, rec) => {
+      if (craftProfFilter.value !== 'all' && prof.id !== craftProfFilter.value) return
+      const name = String(rec.name || '').trim()
+      if (!name) return
+      const nameMx = rec.nameMx || (rec.spellId ? esMxMap[rec.spellId] : '') || ''
+      const craftedId = Number(rec.craftedItemId || 0)
+      const spellId = Number(rec.spellId || 0)
+      const dedupKey = `${prof.id}:${spellId || name.toLowerCase()}`
+      if (seen.has(dedupKey)) return
+
+      if (tokens.length > 0) {
+        const hay = normSimple(`${name} ${nameMx} ${rec.craftedItemName || ''} ${prof.name}`)
+        if (!tokens.every((t) => hay.includes(t))) return
+      }
+
+      seen.add(dedupKey)
+      results.push({
+        id: craftedId,
+        spellId,
+        key: `craft-${prof.id}-${spellId || name}`,
+        name,
+        nameMx: nameMx && nameMx.toLowerCase() !== name.toLowerCase() ? nameMx : '',
+        category: prof.name,
+        isCraft: true,
+        defaultPrice: estimateCraftAhCopper(rec),
+      })
+    }
+
+    for (const prof of CRAFTING_PROFESSIONS) {
+      for (const rec of prof.recipes || []) {
+        pushRecipe(prof, rec)
+        if (tokens.length === 0 && results.length >= 16) break
+      }
+      if (tokens.length === 0 && results.length >= 16) break
+    }
+
+    if (tokens.length > 0 && craftArchive.value?.recipes?.length) {
+      for (const rec of craftArchive.value.recipes) {
+        const prof = profById.get(rec.profId)
+        if (!prof) continue
+        pushRecipe(prof, rec)
+        if (results.length >= 24) break
+      }
+    }
+
+    return results.slice(0, 18)
+  }
+
+  if (tokens.length === 0) return BOARD_ITEMS.slice(0, 12)
   return BOARD_ITEMS.filter((item) => {
     const hay = `${item.name} ${item.category}`
       .toLowerCase()
       .normalize('NFD')
       .replace(/[\u0300-\u036f]/g, '')
-    return hay.includes(q)
+    return tokens.every((t) => hay.includes(t))
   }).slice(0, 14)
 })
 
@@ -185,6 +533,19 @@ function todayLocalDateStr() {
   const m = String(d.getMonth() + 1).padStart(2, '0')
   const day = String(d.getDate()).padStart(2, '0')
   return `${y}-${m}-${day}`
+}
+
+function isoToLocalDateTimeInputs(isoStr) {
+  const d = isoStr ? new Date(isoStr) : null
+  if (!d || !Number.isFinite(d.getTime())) {
+    return { date: todayLocalDateStr(), time: '22:00' }
+  }
+  const y = d.getFullYear()
+  const m = String(d.getMonth() + 1).padStart(2, '0')
+  const day = String(d.getDate()).padStart(2, '0')
+  const hh = String(d.getHours()).padStart(2, '0')
+  const mm = String(d.getMinutes()).padStart(2, '0')
+  return { date: `${y}-${m}-${day}`, time: `${hh}:${mm}` }
 }
 
 function nextDayCloseLabel(dateStr) {
@@ -361,6 +722,12 @@ function canDeletePost(post) {
   return auth.isAdmin || post.author_user_id === auth.user.id
 }
 
+function canEditPost(post) {
+  if (!canDeletePost(post)) return false
+  if (post.type === 'request' && post.status === 'completed') return false
+  return true
+}
+
 async function loadMyRosterChars() {
   if (!auth.isMember || !auth.user?.id) return
   try {
@@ -524,14 +891,33 @@ function scheduleCrafterSearch() {
 function selectCatalogItem(item) {
   selectedCatalogItem.value = item
   customItemMode.value = false
-  manualPriceOverride.value = false
+  manualPriceOverride.value = Boolean(item.isCraft)
   requestForm.value.item_id = Number(item.id || 0)
+  requestForm.value.spell_id = Number(item.spellId || 0)
   requestForm.value.item_name = item.name
   requestForm.value.item_category = item.category
-  const gsc = splitCopperToGsc(liveUnitAhPrice(item))
+  if (item.isCraft) {
+    requestForm.value.quantity_total = 1
+  }
+  const unitCopper = item.isCraft ? Number(item.defaultPrice || 0) : liveUnitAhPrice(item)
+  const gsc = splitCopperToGsc(unitCopper)
   requestForm.value.gold = gsc.gold
   requestForm.value.silver = gsc.silver
   requestForm.value.copper = gsc.copper
+  if (Array.isArray(item.crafters) && item.crafters.length > 0) {
+    matchingCrafters.value = item.crafters
+  } else {
+    scheduleCrafterSearch()
+  }
+  if (craftCrafterFilter.value && item.isCraft) {
+    const personKey = normalizeNameKey(craftCrafterFilter.value)
+    const matched = (item.crafters || []).find(
+      (c) => normalizeNameKey(c.name_key || c.name) === personKey,
+    )
+    if (matched && !isCrafterTagged(matched.name_key)) {
+      toggleTaggedCrafter(matched)
+    }
+  }
 }
 
 function enableCustomItem() {
@@ -539,8 +925,9 @@ function enableCustomItem() {
   manualPriceOverride.value = true
   selectedCatalogItem.value = null
   requestForm.value.item_id = 0
+  requestForm.value.spell_id = 0
   requestForm.value.item_name = itemSearch.value.trim()
-  requestForm.value.item_category = 'Encargo'
+  requestForm.value.item_category = requestCatalogMode.value === 'crafts' ? 'Fabricación' : 'Encargo'
   requestForm.value.gold = 0
   requestForm.value.silver = 10
   requestForm.value.copper = 0
@@ -561,6 +948,9 @@ function addCurrentItemToList() {
   const itemId = customItemMode.value
     ? Number(requestForm.value.item_id || 0)
     : Number(selectedCatalogItem.value?.id || 0)
+  const spellId = customItemMode.value
+    ? Number(requestForm.value.spell_id || 0)
+    : Number(selectedCatalogItem.value?.spellId || requestForm.value.spell_id || 0)
   const unitAh = requestUnitAhCopper.value
   const unitCod = unitAh > 0 ? Math.max(1, Math.round(unitAh * 0.5)) : 0
   const customPrice = customItemMode.value || manualPriceOverride.value
@@ -584,6 +974,7 @@ function addCurrentItemToList() {
       ...requestItems.value,
       {
         item_id: itemId,
+        ...(spellId > 0 ? { spell_id: spellId } : {}),
         item_name: name,
         item_category: requestForm.value.item_category || 'Recurso',
         quantity_total: qty,
@@ -602,6 +993,10 @@ function removeRequestItem(idx) {
 
 function openRequestModal() {
   error.value = ''
+  editingRequestId.value = ''
+  requestCatalogMode.value = 'resources'
+  craftProfFilter.value = 'all'
+  craftCrafterFilter.value = ''
   itemSearch.value = ''
   requestItems.value = []
   taggedCrafters.value = []
@@ -617,7 +1012,10 @@ function openRequestModal() {
 
 function openEventModal() {
   error.value = ''
+  editingEventId.value = ''
   eventForm.value = {
+    category: 'MAZMORRA',
+    instance_id: '',
     title: '',
     event_date: todayLocalDateStr(),
     event_time: '22:00',
@@ -625,6 +1023,94 @@ function openEventModal() {
     description: '',
   }
   showEventModal.value = true
+}
+
+function selectEventCategory(catId) {
+  eventForm.value.category = catId
+  eventForm.value.instance_id = ''
+}
+
+function handleEventInstanceChange(instanceId) {
+  eventForm.value.instance_id = instanceId
+  const inst = eventInstanceOptions.value.find((x) => x.id === instanceId)
+  if (!inst) return
+  eventForm.value.title = inst.name
+  eventForm.value.description = applyMinLevelRequirement(
+    eventForm.value.description,
+    inst.minLevel,
+  )
+}
+
+function openEditPost(post) {
+  error.value = ''
+  if (post.type === 'event') {
+    editingEventId.value = post.id
+    const { date, time } = isoToLocalDateTimeInputs(post.event_date_iso)
+    const parsed = parseEventCategoryTitle(post.title || '')
+    const pool =
+      parsed.category === 'MAZMORRA'
+        ? WOW_CLASSIC_DUNGEONS
+        : parsed.category === 'RAID'
+          ? WOW_CLASSIC_RAIDS
+          : []
+    const matchedInst = pool.find(
+      (x) => x.name.toLowerCase() === parsed.title.toLowerCase(),
+    )
+    eventForm.value = {
+      category: parsed.category || 'ROL',
+      instance_id: matchedInst?.id || '',
+      title: parsed.title || '',
+      event_date: date,
+      event_time: time,
+      event_location: post.event_location || '',
+      description: post.description || '',
+    }
+    showEventModal.value = true
+    return
+  }
+
+  editingRequestId.value = post.id
+  itemSearch.value = ''
+  matchingCrafters.value = []
+  selectCatalogItem(BOARD_ITEMS[0])
+  requestForm.value.quantity_total = 1
+  requestForm.value.duration_hours = 0
+  requestForm.value.recipient_character = post.recipient_character || post.author_name || ''
+  requestForm.value.description = post.description || ''
+  taggedCrafters.value = Array.isArray(post.tagged_crafters)
+    ? post.tagged_crafters.map((c) => ({
+        name: c.name || '',
+        name_key: c.name_key || '',
+      }))
+    : []
+
+  const postItems =
+    Array.isArray(post.items) && post.items.length > 0
+      ? post.items
+      : [
+          {
+            item_id: Number(post.item_id || 0),
+            item_name: post.item_name || post.title || '',
+            item_category: post.item_category || 'Recurso',
+            quantity_total: Math.max(1, Number(post.quantity_total || 1)),
+            quantity_delivered: Math.max(0, Number(post.quantity_delivered || 0)),
+            unit_ah_copper: Math.max(0, Number(post.unit_ah_copper || 0)),
+            unit_cod_copper: Math.max(0, Number(post.unit_cod_copper || 0)),
+          },
+        ]
+
+  requestItems.value = postItems.map((it) => ({
+    item_id: Number(it.item_id || 0),
+    item_name: it.item_name || '',
+    item_category: it.item_category || 'Recurso',
+    quantity_total: Math.max(1, Number(it.quantity_total || 1)),
+    quantity_delivered: Math.max(0, Number(it.quantity_delivered || 0)),
+    unit_ah_copper: Math.max(0, Number(it.unit_ah_copper || 0)),
+    unit_cod_copper: Math.max(0, Number(it.unit_cod_copper || 0)),
+    custom_price: true,
+  }))
+  showRequestModal.value = true
+  scheduleCrafterSearch()
 }
 
 async function openSignupModal(post) {
@@ -745,6 +1231,7 @@ async function submitRequest() {
   try {
     let itemsPayload = requestItems.value.map((it) => ({
       item_id: it.item_id || 0,
+      ...(Number(it.spell_id || 0) > 0 ? { spell_id: Number(it.spell_id) } : {}),
       item_name: it.item_name,
       item_category: it.item_category || 'Recurso',
       quantity_total: Math.max(1, Math.floor(Number(it.quantity_total) || 1)),
@@ -757,9 +1244,13 @@ async function submitRequest() {
       const resolvedItemId = customItemMode.value
         ? Number(requestForm.value.item_id || 0)
         : Number(selectedCatalogItem.value?.id || 0)
+      const resolvedSpellId = customItemMode.value
+        ? Number(requestForm.value.spell_id || 0)
+        : Number(selectedCatalogItem.value?.spellId || requestForm.value.spell_id || 0)
       itemsPayload = [
         {
           item_id: resolvedItemId,
+          ...(resolvedSpellId > 0 ? { spell_id: resolvedSpellId } : {}),
           item_name: requestForm.value.item_name,
           item_category: requestForm.value.item_category || 'Recurso',
           quantity_total: Math.max(1, Math.floor(Number(requestForm.value.quantity_total) || 1)),
@@ -769,22 +1260,33 @@ async function submitRequest() {
       ]
     }
 
-    await apiFetch('/api/board', {
-      method: 'POST',
-      body: {
-        type: 'request',
-        items: itemsPayload,
-        duration_hours: Number(requestForm.value.duration_hours) || 24,
-        recipient_character: requestForm.value.recipient_character || auth.displayName,
-        description: requestForm.value.description,
-        tagged_crafters: taggedCrafters.value,
-      },
+    const isEditing = Boolean(editingRequestId.value)
+    const endpoint = isEditing
+      ? `/api/board/${encodeURIComponent(editingRequestId.value)}`
+      : '/api/board'
+    const payload = {
+      type: 'request',
+      items: itemsPayload,
+      recipient_character: requestForm.value.recipient_character || auth.displayName,
+      description: requestForm.value.description,
+      tagged_crafters: taggedCrafters.value,
+    }
+    if (!isEditing || Number(requestForm.value.duration_hours) > 0) {
+      payload.duration_hours = Number(requestForm.value.duration_hours) || 24
+    }
+
+    await apiFetch(endpoint, {
+      method: isEditing ? 'PUT' : 'POST',
+      body: payload,
     })
     showRequestModal.value = false
+    editingRequestId.value = ''
     requestItems.value = []
     taggedCrafters.value = []
     flashStatus(
-      `Petición de ${itemsPayload.length === 1 ? itemsPayload[0].item_name : `${itemsPayload.length} recursos`} publicada por ${requestForm.value.duration_hours} hs (-50% C.O.D.).`,
+      isEditing
+        ? 'Petición actualizada en el tablón.'
+        : `Petición de ${itemsPayload.length === 1 ? itemsPayload[0].item_name : `${itemsPayload.length} recursos`} publicada por ${requestForm.value.duration_hours} hs (-50% C.O.D.).`,
     )
     await loadBoard(true)
   } catch (err) {
@@ -802,11 +1304,19 @@ async function submitEvent() {
     if (!ts) {
       throw new Error('Elegí una fecha y hora válidas.')
     }
-    await apiFetch('/api/board', {
-      method: 'POST',
+    const isEditing = Boolean(editingEventId.value)
+    const endpoint = isEditing
+      ? `/api/board/${encodeURIComponent(editingEventId.value)}`
+      : '/api/board'
+    const formattedTitle = formatEventCategoryTitle(
+      eventForm.value.category,
+      eventForm.value.title,
+    )
+    await apiFetch(endpoint, {
+      method: isEditing ? 'PUT' : 'POST',
       body: {
         type: 'event',
-        title: eventForm.value.title,
+        title: formattedTitle,
         event_date: eventForm.value.event_date,
         event_time: eventForm.value.event_time,
         event_at_iso: ts.eventAtIso,
@@ -816,8 +1326,11 @@ async function submitEvent() {
       },
     })
     showEventModal.value = false
+    editingEventId.value = ''
     flashStatus(
-      `Evento oficial publicado. Cada miembro lo verá en su propia hora local hasta el ${nextDayCloseLabel(eventForm.value.event_date)}.`,
+      isEditing
+        ? 'Evento oficial actualizado (las inscripciones existentes se conservan).'
+        : `Evento oficial publicado. Cada miembro lo verá en su propia hora local hasta el ${nextDayCloseLabel(eventForm.value.event_date)}.`,
     )
     await loadBoard(true)
   } catch (err) {
@@ -1299,6 +1812,17 @@ onUnmounted(() => {
                 </span>
 
                 <button
+                  v-if="canEditPost(post)"
+                  type="button"
+                  class="rounded-md border border-[#d4af37]/35 p-1 text-[#ebd074] transition hover:bg-[#d4af37]/15"
+                  :aria-label="`Editar anuncio ${post.title}`"
+                  title="Editar"
+                  @click="openEditPost(post)"
+                >
+                  <Pencil class="h-3 w-3" aria-hidden="true" />
+                </button>
+
+                <button
                   v-if="canDeletePost(post)"
                   type="button"
                   class="rounded-md border border-rose-500/35 p-1 text-rose-300 transition hover:bg-rose-500/15"
@@ -1414,7 +1938,14 @@ onUnmounted(() => {
                         title="Estará transmitiendo en stream"
                       >
                         <Radio class="h-2.5 w-2.5" aria-hidden="true" />
-                        Stream
+                        En stream
+                      </span>
+                      <span
+                        v-else
+                        class="inline-flex shrink-0 items-center rounded-full border border-white/12 bg-white/5 px-2 py-0.5 text-[10px] font-medium text-[#9da7c0]"
+                        title="Participa sin transmitir en stream"
+                      >
+                        Sin stream
                       </span>
                     </li>
                   </ul>
@@ -1431,15 +1962,27 @@ onUnmounted(() => {
                 <div class="min-w-0 flex-1">
                   <div class="flex flex-wrap items-center gap-2">
                     <h3 class="font-display text-lg font-bold text-[#f3ede0]">
-                      {{
-                        (post.items?.length || 0) > 1
-                          ? `Pedido de ${post.items.length} recursos`
-                          : `${post.quantity_total} × ${post.item_name}`
-                      }}
+                      <template v-if="(post.items?.length || 0) > 1">
+                        Pedido de {{ post.items.length }} ítems
+                      </template>
+                      <template v-else-if="postItemTooltipUrl(post)">
+                        {{ post.quantity_total }} ×
+                        <a
+                          :href="postItemTooltipUrl(post)"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          class="transition hover:text-[#ebd074] hover:underline"
+                        >
+                          {{ post.item_name }}
+                        </a>
+                      </template>
+                      <template v-else>
+                        {{ `${post.quantity_total} × ${post.item_name}` }}
+                      </template>
                     </h3>
                     <a
-                      v-if="(post.items?.length || 0) <= 1 && post.item_id > 0"
-                      :href="wowheadItemUrl(post.item_id)"
+                      v-if="(post.items?.length || 0) <= 1 && postItemTooltipUrl(post)"
+                      :href="postItemTooltipUrl(post)"
                       target="_blank"
                       rel="noopener noreferrer"
                       :aria-label="`Ver ${post.item_name} en Wowhead`"
@@ -1472,8 +2015,8 @@ onUnmounted(() => {
                           {{ it.quantity_delivered }}/{{ it.quantity_total }}
                         </span>
                         <a
-                          v-if="it.item_id > 0"
-                          :href="wowheadItemUrl(it.item_id)"
+                          v-if="catalogItemTooltipUrl(it)"
+                          :href="catalogItemTooltipUrl(it)"
                           target="_blank"
                           rel="noopener noreferrer"
                           class="truncate font-medium text-[#f3ede0] transition hover:text-[#ebd074] hover:underline"
@@ -1732,9 +2275,15 @@ onUnmounted(() => {
       <div class="grimorio-panel max-h-[90vh] w-full max-w-xl overflow-y-auto rounded-2xl p-6">
         <div class="flex items-center justify-between border-b border-[var(--border-gold)] pb-4">
           <div>
-            <h3 class="font-display text-xl font-bold text-[#ebd074]">Pedir Recursos a la Hermandad</h3>
+            <h3 class="font-display text-xl font-bold text-[#ebd074]">
+              {{ editingRequestId ? 'Editar Petición' : 'Pedir Recursos o Fabricaciones' }}
+            </h3>
             <p class="mt-0.5 text-xs text-[#9da7c0]">
-              Armá tu lista de recursos (1 o varios) · Se calcula el total Contra Reembolso (-50% Hermandad).
+              {{
+                editingRequestId
+                  ? 'Ajustá cantidades, recursos, fabricaciones, destinatario o nota. Las entregas ya registradas se conservan.'
+                  : 'Pedí materiales o encargos de profesión (1 o varios) · Pasá el mouse por cualquier ítem para ver qué hace o fabrica.'
+              }}
             </p>
           </div>
           <button
@@ -1748,10 +2297,137 @@ onUnmounted(() => {
         </div>
 
         <form class="mt-5 space-y-4" @submit.prevent="submitRequest">
-          <!-- Buscador de recurso del catálogo -->
+          <!-- Selector de modo: Recursos vs Fabricaciones -->
+          <div class="grid grid-cols-2 gap-2" role="tablist" aria-label="Tipo de catálogo del pedido">
+            <button
+              type="button"
+              role="tab"
+              :aria-selected="requestCatalogMode === 'resources'"
+              class="inline-flex items-center justify-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-bold transition"
+              :class="
+                requestCatalogMode === 'resources'
+                  ? 'border-[#ebd074] bg-[#d4af37]/20 text-[#f7e29c]'
+                  : 'border-white/10 bg-[#0b1020] text-[#b7c0d8] hover:border-[#d4af37]/45'
+              "
+              @click="switchRequestCatalogMode('resources')"
+            >
+              <Package class="h-3.5 w-3.5" aria-hidden="true" />
+              Recursos (Mats)
+            </button>
+            <button
+              type="button"
+              role="tab"
+              :aria-selected="requestCatalogMode === 'crafts'"
+              class="inline-flex items-center justify-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-bold transition"
+              :class="
+                requestCatalogMode === 'crafts'
+                  ? 'border-[#ebd074] bg-[#d4af37]/20 text-[#f7e29c]'
+                  : 'border-white/10 bg-[#0b1020] text-[#b7c0d8] hover:border-[#d4af37]/45'
+              "
+              @click="switchRequestCatalogMode('crafts')"
+            >
+              <Hammer class="h-3.5 w-3.5" aria-hidden="true" />
+              Fabricaciones{{ guildCraftRecipes.length ? ` (${guildCraftRecipes.length})` : '' }}
+            </button>
+          </div>
+
+          <!-- Doble filtro: Profesión + Persona/Artesano + alcance -->
+          <div v-if="requestCatalogMode === 'crafts'" class="space-y-2.5">
+            <div class="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+              <label class="inline-flex cursor-pointer items-center gap-1.5 font-semibold text-[#ebd074]">
+                <input
+                  v-model="guildRecipesOnly"
+                  type="checkbox"
+                  class="h-3.5 w-3.5 rounded border-white/25 bg-[#0b1020] accent-[#d4af37]"
+                />
+                Solo recetas aprendidas en la hermandad ({{ guildCraftRecipes.length }})
+              </label>
+              <span v-if="loadingGuildCrafts" class="text-[10px] text-[#9da7c0]">
+                Cargando recetas de miembros…
+              </span>
+            </div>
+
+            <!-- Selector de Persona (doble filtro con validación en rojo si no tiene la receta) -->
+            <div>
+              <label for="board-craft-person" class="mb-1 block text-[11px] font-semibold text-[#c9d1e4]">
+                Filtrar por persona / artesano (opcional)
+              </label>
+              <select
+                id="board-craft-person"
+                :value="craftCrafterFilter"
+                class="grimorio-input py-1.5 text-xs transition"
+                :class="
+                  selectedPersonRecipeStatus.active && !selectedPersonRecipeStatus.hasRecipe
+                    ? '!border-rose-500 !bg-rose-500/12 !text-rose-200 ring-1 ring-rose-500/50'
+                    : selectedPersonRecipeStatus.active && selectedPersonRecipeStatus.hasRecipe
+                      ? '!border-emerald-400/70 !bg-emerald-500/10 !text-emerald-200'
+                      : ''
+                "
+                @change="handleCraftCrafterFilterChange($event.target.value)"
+              >
+                <option value="">— Cualquier miembro de la hermandad —</option>
+                <option
+                  v-for="p in craftPersonOptions"
+                  :key="p.name_key"
+                  :value="p.name_key"
+                >
+                  {{ p.name }} ({{ p.recipeCount }} {{ p.recipeCount === 1 ? 'receta' : 'recetas' }})
+                </option>
+              </select>
+
+              <p
+                v-if="selectedPersonRecipeStatus.active && !selectedPersonRecipeStatus.hasRecipe"
+                role="alert"
+                class="mt-1.5 rounded-lg border border-rose-500/45 bg-rose-500/12 px-2.5 py-1.5 text-[11px] font-semibold text-rose-200"
+              >
+                Esta persona no dispone de esa receta ({{ requestForm.item_name }}).
+              </p>
+              <p
+                v-else-if="selectedPersonRecipeStatus.active && selectedPersonRecipeStatus.hasRecipe"
+                class="mt-1 text-[11px] font-medium text-emerald-300"
+              >
+                ✓ {{ selectedPersonRecipeStatus.personName }} dispone de «{{ requestForm.item_name }}».
+              </p>
+            </div>
+
+            <div class="flex flex-wrap gap-1">
+              <button
+                type="button"
+                class="rounded-md border px-2 py-0.5 text-[10px] font-semibold transition"
+                :class="
+                  craftProfFilter === 'all'
+                    ? 'border-[#ebd074] bg-[#d4af37]/20 text-[#f7e29c]'
+                    : 'border-white/10 bg-[#0b1020] text-[#9da7c0] hover:text-white'
+                "
+                @click="craftProfFilter = 'all'"
+              >
+                Todas
+              </button>
+              <button
+                v-for="p in CRAFTING_PROFESSIONS"
+                :key="p.id"
+                type="button"
+                class="rounded-md border px-2 py-0.5 text-[10px] font-semibold transition"
+                :class="
+                  craftProfFilter === p.id
+                    ? 'border-[#ebd074] bg-[#d4af37]/20 text-[#f7e29c]'
+                    : 'border-white/10 bg-[#0b1020] text-[#9da7c0] hover:text-white'
+                "
+                @click="craftProfFilter = p.id"
+              >
+                {{ p.name }}
+              </button>
+            </div>
+          </div>
+
+          <!-- Buscador de recurso o fabricación del catálogo -->
           <div>
             <label for="board-item-search" class="mb-1 block text-xs font-semibold text-[#c9d1e4]">
-              Buscar recurso (menas, hierbas, telas, cueros, polvos…)
+              {{
+                requestCatalogMode === 'crafts'
+                  ? 'Buscar fabricación o encantamiento (pasá el mouse para ver tooltip de Wowhead)'
+                  : 'Buscar recurso (pasá el mouse para ver tooltip de Wowhead)'
+              }}
             </label>
             <div class="relative">
               <Search
@@ -1762,26 +2438,55 @@ onUnmounted(() => {
                 id="board-item-search"
                 v-model="itemSearch"
                 type="search"
-                placeholder="Ej: Mena de cobre, Paño de lino, Flor de paz…"
+                :placeholder="
+                  requestCatalogMode === 'crafts'
+                    ? 'Ej: Almófar de mitril, Brazales de oro duro, Poción, Encantar…'
+                    : 'Ej: Mena de cobre, Paño de lino, Flor de paz…'
+                "
                 class="grimorio-input py-2 pl-9 text-xs"
               />
             </div>
 
-            <div class="mt-2 flex max-h-36 flex-wrap gap-1.5 overflow-y-auto pr-1">
-              <button
-                v-for="item in filteredCatalogItems"
-                :key="item.id"
-                type="button"
-                class="rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition"
-                :class="
-                  !customItemMode && selectedCatalogItem?.id === item.id
-                    ? 'border-[#ebd074] bg-[#d4af37]/20 text-[#f7e29c]'
-                    : 'border-white/10 bg-[#0b1020] text-[#c3cbe0] hover:border-[#d4af37]/45'
-                "
-                @click="selectCatalogItem(item)"
-              >
-                {{ item.name }}
-              </button>
+            <div class="mt-2 flex max-h-40 flex-wrap gap-1.5 overflow-y-auto pr-1">
+              <template v-for="item in filteredCatalogItems" :key="item.key || item.id">
+                <a
+                  v-if="catalogItemTooltipUrl(item)"
+                  :href="catalogItemTooltipUrl(item)"
+                  class="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition"
+                  :class="
+                    !customItemMode &&
+                    (item.key ? selectedCatalogItem?.key === item.key : selectedCatalogItem?.id === item.id)
+                      ? 'border-[#ebd074] bg-[#d4af37]/20 text-[#f7e29c]'
+                      : 'border-white/10 bg-[#0b1020] text-[#c3cbe0] hover:border-[#d4af37]/45'
+                  "
+                  @click.prevent="selectCatalogItem(item)"
+                >
+                  <span>{{ item.name }}</span>
+                  <span v-if="item.isCraft" class="text-[9px] font-normal text-[#9da7c0]">
+                    · {{ item.category }}
+                  </span>
+                  <span
+                    v-if="item.crafters?.length"
+                    class="rounded bg-emerald-500/20 px-1 font-mono text-[9px] font-bold text-emerald-300"
+                    :title="`Lo saben fabricar: ${item.crafters.map((c) => c.name).join(', ')}`"
+                  >
+                    {{ item.crafters.length }}
+                  </span>
+                </a>
+                <button
+                  v-else
+                  type="button"
+                  class="rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition"
+                  :class="
+                    !customItemMode && selectedCatalogItem?.id === item.id
+                      ? 'border-[#ebd074] bg-[#d4af37]/20 text-[#f7e29c]'
+                      : 'border-white/10 bg-[#0b1020] text-[#c3cbe0] hover:border-[#d4af37]/45'
+                  "
+                  @click="selectCatalogItem(item)"
+                >
+                  {{ item.name }}
+                </button>
+              </template>
               <button
                 type="button"
                 class="rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition"
@@ -1792,7 +2497,7 @@ onUnmounted(() => {
                 "
                 @click="enableCustomItem"
               >
-                + Otro recurso…
+                + Otro ítem…
               </button>
             </div>
           </div>
@@ -1936,12 +2641,28 @@ onUnmounted(() => {
                   <input
                     v-model.number="item.quantity_total"
                     type="number"
-                    min="1"
+                    :min="Math.max(1, Number(item.quantity_delivered || 0))"
                     max="9999"
                     :aria-label="`Cantidad de ${item.item_name}`"
                     class="w-16 rounded-md border border-white/15 bg-[#0b1020] px-1.5 py-0.5 text-center font-mono text-xs font-bold text-[#ebd074] tabular-nums"
                   />
-                  <span class="truncate font-semibold text-[#f3ede0]">{{ item.item_name }}</span>
+                  <a
+                    v-if="catalogItemTooltipUrl(item)"
+                    :href="catalogItemTooltipUrl(item)"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="truncate font-semibold text-[#f3ede0] transition hover:text-[#ebd074] hover:underline"
+                  >
+                    {{ item.item_name }}
+                  </a>
+                  <span v-else class="truncate font-semibold text-[#f3ede0]">{{ item.item_name }}</span>
+                  <span
+                    v-if="Number(item.quantity_delivered || 0) > 0"
+                    class="shrink-0 rounded-full border border-emerald-400/35 bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] text-emerald-200"
+                    title="Unidades ya entregadas"
+                  >
+                    {{ item.quantity_delivered }} entr.
+                  </span>
                 </div>
                 <div class="flex shrink-0 items-center gap-2">
                   <WowMoney
@@ -1952,7 +2673,13 @@ onUnmounted(() => {
                   />
                   <button
                     type="button"
-                    class="rounded-md p-1 text-rose-300 transition hover:bg-rose-500/15"
+                    :disabled="Number(item.quantity_delivered || 0) > 0"
+                    class="rounded-md p-1 text-rose-300 transition hover:bg-rose-500/15 disabled:cursor-not-allowed disabled:opacity-35"
+                    :title="
+                      Number(item.quantity_delivered || 0) > 0
+                        ? 'Ya tiene entregas registradas'
+                        : 'Quitar de la lista'
+                    "
                     :aria-label="`Quitar ${item.item_name} de la lista`"
                     @click="removeRequestItem(idx)"
                   >
@@ -2053,7 +2780,27 @@ onUnmounted(() => {
               <span class="mb-1 block text-xs font-semibold text-[#c9d1e4]">
                 Duración en el tablón
               </span>
-              <div class="grid grid-cols-3 gap-1.5" role="radiogroup" aria-label="Duración de la petición">
+              <div
+                class="grid gap-1.5"
+                :class="editingRequestId ? 'grid-cols-4' : 'grid-cols-3'"
+                role="radiogroup"
+                aria-label="Duración de la petición"
+              >
+                <button
+                  v-if="editingRequestId"
+                  type="button"
+                  role="radio"
+                  :aria-checked="requestForm.duration_hours === 0"
+                  class="rounded-xl border px-1.5 py-2 text-center text-[11px] font-bold transition"
+                  :class="
+                    requestForm.duration_hours === 0
+                      ? 'border-[#ebd074] bg-[#d4af37]/20 text-[#f7e29c]'
+                      : 'border-white/10 bg-[#0b1020] text-[#b7c0d8] hover:border-[#d4af37]/45'
+                  "
+                  @click="requestForm.duration_hours = 0"
+                >
+                  Igual
+                </button>
                 <button
                   v-for="hrs in BOARD_DURATION_OPTIONS"
                   :key="hrs"
@@ -2101,7 +2848,15 @@ onUnmounted(() => {
               :disabled="submittingRequest"
               class="btn-gold rounded-xl px-5 py-2 text-xs disabled:opacity-50"
             >
-              {{ submittingRequest ? 'Publicando…' : `Clavar en el Tablón (${requestForm.duration_hours} hs)` }}
+              {{
+                submittingRequest
+                  ? editingRequestId
+                    ? 'Guardando…'
+                    : 'Publicando…'
+                  : editingRequestId
+                    ? 'Guardar Cambios'
+                    : `Clavar en el Tablón (${requestForm.duration_hours} hs)`
+              }}
             </button>
           </div>
         </form>
@@ -2529,9 +3284,15 @@ onUnmounted(() => {
       <div class="grimorio-panel max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-2xl p-6">
         <div class="flex items-center justify-between border-b border-[var(--border-gold)] pb-4">
           <div>
-            <h3 class="font-display text-xl font-bold text-[#ebd074]">Convocar Evento de Hermandad</h3>
+            <h3 class="font-display text-xl font-bold text-[#ebd074]">
+              {{ editingEventId ? 'Editar Evento de Hermandad' : 'Convocar Evento de Hermandad' }}
+            </h3>
             <p class="mt-0.5 text-xs text-[#9da7c0]">
-              Sin límite de 24 hs previas · Se cierra automáticamente a las 00:00 hs del día siguiente al evento.
+              {{
+                editingEventId
+                  ? 'Modificá título, fecha, horario, lugar o detalles · Quienes ya se anotaron conservan su lugar.'
+                  : 'Sin límite de 24 hs previas · Se cierra automáticamente a las 00:00 hs del día siguiente al evento.'
+              }}
             </p>
           </div>
           <button
@@ -2545,6 +3306,55 @@ onUnmounted(() => {
         </div>
 
         <form class="mt-5 space-y-4" @submit.prevent="submitEvent">
+          <!-- Categoría del evento -->
+          <div>
+            <span class="mb-1.5 block text-xs font-semibold text-[#c9d1e4]">
+              Categoría *
+            </span>
+            <div class="flex flex-wrap gap-1.5" role="radiogroup" aria-label="Categoría del evento">
+              <button
+                v-for="cat in EVENT_CATEGORIES"
+                :key="cat.id"
+                type="button"
+                role="radio"
+                :aria-checked="eventForm.category === cat.id"
+                class="rounded-lg border px-2.5 py-1.5 text-[11px] font-bold tracking-wider transition"
+                :class="
+                  eventForm.category === cat.id
+                    ? 'border-[#ebd074] bg-[#d4af37]/22 text-[#f7e29c]'
+                    : 'border-white/12 bg-[#0b1020] text-[#b7c0d8] hover:border-[#d4af37]/45 hover:text-[#f3ede0]'
+                "
+                @click="selectEventCategory(cat.id)"
+              >
+                [{{ cat.label }}]
+              </button>
+            </div>
+          </div>
+
+          <!-- Selector rápido de Mazmorra o Raid (autorrellena título y nivel mínimo requerido) -->
+          <div v-if="eventInstanceOptions.length > 0">
+            <label for="ev-instance" class="mb-1 block text-xs font-semibold text-[#c9d1e4]">
+              {{ eventForm.category === 'RAID' ? 'Seleccionar Raid (autorrellena nivel mínimo)' : 'Seleccionar Mazmorra (autorrellena nivel mínimo)' }}
+            </label>
+            <select
+              id="ev-instance"
+              :value="eventForm.instance_id"
+              class="grimorio-input"
+              @change="handleEventInstanceChange($event.target.value)"
+            >
+              <option value="">
+                {{ eventForm.category === 'RAID' ? '— Elegir banda / raid de WoW Forever —' : '— Elegir mazmorra de WoW Forever —' }}
+              </option>
+              <option
+                v-for="inst in eventInstanceOptions"
+                :key="inst.id"
+                :value="inst.id"
+              >
+                {{ inst.name }} (Nv. {{ inst.levelRange }}{{ inst.forever ? ' · ★ Forever' : '' }})
+              </option>
+            </select>
+          </div>
+
           <div>
             <label for="ev-title" class="mb-1 block text-xs font-semibold text-[#c9d1e4]">
               Título del evento *
@@ -2555,10 +3365,13 @@ onUnmounted(() => {
               type="text"
               required
               minlength="3"
-              maxlength="100"
-              placeholder="Ej: Expedición a Gnomeregan · Grupo Starbomb"
+              maxlength="85"
+              placeholder="Ej: Ciudad Sumergida / Expedición a Gnomeregan"
               class="grimorio-input"
             />
+            <p v-if="eventForm.title.trim()" class="mt-1 text-[11px] text-[#9da7c0]">
+              Se publicará como: <strong class="font-display text-[#f7e29c]">{{ eventTitlePreview }}</strong>
+            </p>
           </div>
 
           <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -2637,7 +3450,15 @@ onUnmounted(() => {
               :disabled="submittingEvent"
               class="btn-gold rounded-xl px-5 py-2 text-xs disabled:opacity-50"
             >
-              {{ submittingEvent ? 'Publicando…' : 'Publicar Evento' }}
+              {{
+                submittingEvent
+                  ? editingEventId
+                    ? 'Guardando…'
+                    : 'Publicando…'
+                  : editingEventId
+                    ? 'Guardar Cambios'
+                    : 'Publicar Evento'
+              }}
             </button>
           </div>
         </form>

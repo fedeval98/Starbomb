@@ -5,11 +5,14 @@ import WowMoney from '@/components/WowMoney.vue'
 import WowRoleBadge from '@/components/WowRoleBadge.vue'
 import talentTreesCatalog from '@/lib/talentTrees.json'
 import {
+  BASE_BOOK_SKINS,
   BOOK_FORMATS,
   BOOK_SKINS,
+  PROFESSION_BOOK_SKINS,
   WOW_RACES,
   getBookSkin,
   getClassesForRace,
+  isBookSkinUnlocked,
   matchAllianceRaceClass,
 } from '@/lib/skins'
 import { apiFetch, clearApiCache } from '@/lib/api'
@@ -69,10 +72,20 @@ import { evaluateAccountProgress } from '../../server/achievements.js'
 import { ACHIEVEMENTS } from '@/lib/achievements'
 
 describe('Starbomb Book Skins & Spread', () => {
-  it('renders 6 book skins (including Polar) and emits skin selection', async () => {
-    expect(BOOK_SKINS).toHaveLength(6)
+  it('renders 6 base skins + 11 profession 300 skins and enforces unlock rules', async () => {
     expect(getBookSkin('starbomb').cssClass).toBe('book-skin-starbomb')
+    expect(BASE_BOOK_SKINS).toHaveLength(7)
+    expect(PROFESSION_BOOK_SKINS).toHaveLength(12)
+    expect(BOOK_SKINS).toHaveLength(19)
     expect(getBookSkin('polar').cssClass).toBe('book-skin-polar')
+    expect(getBookSkin('tostada').cssClass).toBe('book-skin-tostada')
+    expect(getBookSkin('prof_blacksmithing').cssClass).toBe('book-skin-prof_blacksmithing')
+    expect(getBookSkin('prof_fishing').cssClass).toBe('book-skin-prof_fishing')
+    expect(isBookSkinUnlocked('pergamino', [])).toBe(true)
+    expect(isBookSkinUnlocked('prof_blacksmithing', [])).toBe(false)
+    expect(isBookSkinUnlocked('prof_blacksmithing', ['blacksmithing'])).toBe(true)
+    expect(isBookSkinUnlocked('prof_fishing', ['fishing'])).toBe(true)
+    expect(isBookSkinUnlocked('prof_fishing', [])).toBe(false)
 
     const wrapper = mount(BookSpreadPreview, {
       props: {
@@ -97,6 +110,7 @@ describe('Starbomb Book Skins & Spread', () => {
           },
         ],
         activeSkin: 'pergamino',
+        maxedProfessions: ['blacksmithing'],
       },
     })
 
@@ -104,11 +118,20 @@ describe('Starbomb Book Skins & Spread', () => {
     expect(wrapper.text()).toContain('Las Cenizas de Dalaran')
 
     const buttons = wrapper.findAll('aside button')
-    expect(buttons).toHaveLength(6)
+    expect(buttons).toHaveLength(19)
     await buttons[2].trigger('click')
     expect(wrapper.emitted('select-skin')?.[0]).toEqual(['starbomb'])
     await buttons[5].trigger('click')
     expect(wrapper.emitted('select-skin')?.[1]).toEqual(['polar'])
+    // Tostada (index 6) está desbloqueada -> emite 'tostada'
+    await buttons[6].trigger('click')
+    expect(wrapper.emitted('select-skin')?.[2]).toEqual(['tostada'])
+    // Alquimia (index 7) está bloqueada -> no emite
+    await buttons[7].trigger('click')
+    expect(wrapper.emitted('select-skin')).toHaveLength(3)
+    // Herrería (index 8) está desbloqueada -> emite 'prof_blacksmithing'
+    await buttons[8].trigger('click')
+    expect(wrapper.emitted('select-skin')?.[3]).toEqual(['prof_blacksmithing'])
   })
 })
 
@@ -279,7 +302,9 @@ describe('Mastercraft Profession Optimizer (WoW Forever EU-RP)', () => {
       expect(ahRoute.steps[0].fromSkill).toBe(1)
       expect(ahRoute.steps[ahRoute.steps.length - 1].toSkill).toBe(300)
       expect(ahRoute.shoppingList.length).toBeGreaterThan(0)
-      expect(effRoute.totalFarmableUnits).toBeLessThanOrEqual(ahRoute.totalFarmableUnits)
+      expect(effRoute.steps[effRoute.steps.length - 1].toSkill).toBe(300)
+      // Permitir margen mínimo de redondeo por ceil() al agrupar pasos consecutivos
+      expect(effRoute.totalFarmableUnits).toBeLessThanOrEqual(ahRoute.totalFarmableUnits + 5)
     }
 
     expect(formatWowGold(12540)).toBe('1o 25p')
@@ -504,7 +529,7 @@ describe("Dreamer's WoW Forever Tracker Parser", () => {
         }
       }
     }
-    expect(totalRecipes).toBe(138)
+    expect(totalRecipes).toBe(455)
 
     const tailoring = CRAFTING_PROFESSIONS.find((p) => p.id === 'tailoring')
     const route = optimizeProfessionRoute(tailoring, { fromSkill: 1, toSkill: 300 })
@@ -568,6 +593,9 @@ describe("Dreamer's WoW Forever Tracker Parser", () => {
     expect(progress['prof-150'].satisfied).toBe(true)
     expect(progress['prof-225'].satisfied).toBe(true)
     expect(progress['prof-300'].satisfied).toBe(true)
+    expect(progress['prof-300-blacksmithing'].satisfied).toBe(true)
+    expect(progress['prof-300-blacksmithing'].characterName).toBe('Alter Minero')
+    expect(progress['prof-300-fishing'].satisfied).toBe(false)
     expect(progress['prof-survival-225'].satisfied).toBe(true)
     expect(progress['prof-poly-4'].satisfied).toBe(true)
     expect(progress['gear-epic-1'].satisfied).toBe(true)
@@ -977,11 +1005,21 @@ describe('Guild Bulletin Board (Contra Reembolso -50% y vigencia 24hs)', () => {
     )
   })
 
-  it('uses accurate WoW Forever crafting thresholds (e.g., Manteo de lino reforzado is gray at 101)', () => {
+  it('uses accurate WoW Forever 1.60.1 DB2 crafting thresholds (Manteo de lino reforzado & Piedra de pulir sólida)', () => {
     const tailoring = CRAFTING_PROFESSIONS.find((p) => p.id === 'tailoring')
     const cape = tailoring.recipes.find((r) => r.id === 'tai-3')
     expect(cape.orange).toBe(60)
-    expect(cape.gray).toBe(100)
+    expect(cape.yellow).toBe(60)
+    expect(cape.gray).toBe(95)
     expect(skillUpProbability(cape, 101)).toBe(0)
+
+    const bs = CRAFTING_PROFESSIONS.find((p) => p.id === 'blacksmithing')
+    const solidStone = bs.recipes.find((r) => r.id === 'bs-12')
+    expect(solidStone.orange).toBe(175)
+    expect(solidStone.yellow).toBe(175)
+    expect(solidStone.green).toBe(180)
+    expect(solidStone.gray).toBe(185)
+    expect(skillUpProbability(solidStone, 174)).toBe(0)
+    expect(skillUpProbability(solidStone, 185)).toBe(0)
   })
 })

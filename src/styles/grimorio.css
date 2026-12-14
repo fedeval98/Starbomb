@@ -296,33 +296,381 @@
 .book-skin-bosque .book-mention { background: rgba(78, 143, 97, 0.26); color: #ebd074; }
 .book-skin-bosque .book-mention:hover { background: rgba(78, 143, 97, 0.42); }
 
-/* Skin 6: Crónica Polar (Forjaz / Nieve / Escarcha) */
+/* Skin 6: Crónica Polar (Noche glaciar oscura — cómoda para lectura prolongada) */
 .book-skin-polar {
   background:
-    radial-gradient(circle at 50% 0%, rgba(255, 255, 255, 0.94), transparent 62%),
-    radial-gradient(circle at 86% 88%, rgba(125, 211, 252, 0.24), transparent 46%),
-    linear-gradient(180deg, #f0f8fd 0%, #e1f1fa 55%, #cde5f4 100%);
-  color: #102336;
-  border: 3px solid #5aa3cc;
+    radial-gradient(circle at 50% 0%, rgba(125, 211, 252, 0.14), transparent 58%),
+    radial-gradient(circle at 86% 88%, rgba(56, 189, 248, 0.12), transparent 48%),
+    linear-gradient(180deg, #132538 0%, #0f1f30 55%, #0b1726 100%);
+  color: #d8ebf8;
+  border: 3px solid #3c7ea6;
   box-shadow:
-    inset 0 0 0 2px rgba(255, 255, 255, 0.72),
-    inset 0 0 42px rgba(45, 114, 158, 0.22),
-    0 24px 48px -22px rgba(0, 0, 0, 0.88);
+    inset 0 0 0 1px rgba(147, 218, 255, 0.22),
+    inset 0 0 46px rgba(4, 12, 24, 0.65),
+    0 24px 48px -22px rgba(0, 0, 0, 0.92);
 }
 @media (min-width: 768px) {
   .book-skin-polar {
     background:
-      radial-gradient(circle at 50% 0%, rgba(255, 255, 255, 0.92), transparent 60%),
-      linear-gradient(90deg, #cde5f4 0%, #ebf6fc 14%, #f2f9fe 47%, #c2def0 50%, #f2f9fe 53%, #ebf6fc 86%, #cde5f4 100%);
+      radial-gradient(circle at 50% 0%, rgba(125, 211, 252, 0.12), transparent 56%),
+      linear-gradient(90deg, #0b1726 0%, #112235 14%, #152a40 47%, #08121f 50%, #152a40 53%, #112235 86%, #0b1726 100%);
   }
 }
-.book-skin-polar .book-title { color: #0b3352; }
-.book-skin-polar .book-meta { color: #335b7a; border-color: rgba(54, 118, 160, 0.34); }
-.book-skin-polar .book-dropcap { color: #146a9c; }
-.book-skin-polar .book-pill { background: rgba(20, 106, 156, 0.12); color: #12486b; border-color: rgba(45, 128, 178, 0.38); }
-.book-skin-polar .book-spine { background: linear-gradient(90deg, transparent, rgba(25, 76, 112, 0.22), transparent); }
-.book-skin-polar .book-mention { background: rgba(20, 106, 156, 0.13); color: #0e4f78; }
-.book-skin-polar .book-mention:hover { background: rgba(20, 106, 156, 0.24); }
+.book-skin-polar .book-title { color: #a7e3ff; }
+.book-skin-polar .book-meta { color: #7fa7c4; border-color: rgba(125, 211, 252, 0.24); }
+.book-skin-polar .book-dropcap { color: #67c8f8; }
+.book-skin-polar .book-pill { background: rgba(56, 189, 248, 0.14); color: #bae6fd; border-color: rgba(125, 211, 252, 0.34); }
+.book-skin-polar .book-spine { background: linear-gradient(90deg, transparent, rgba(3, 9, 18, 0.62), transparent); }
+.book-skin-polar .book-mention { background: rgba(56, 189, 248, 0.16); color: #9be0ff; }
+.book-skin-polar .book-mention:hover { background: rgba(56, 189, 248, 0.28); color: #e0f5ff; }
+
+/* Skin 7: Tostada Dorada — corteza marrón horneada, borde de miga clara y centro bien dorado con alvéolos de pan */
+.book-skin-tostada {
+  background:
+    /* Alvéolos / poros orgánicos de pan tostado (borde dorado oscuro + hueco cálido) */
+    radial-gradient(ellipse 4.2px 3px at 16% 22%, rgba(255, 240, 206, 0.45) 0%, rgba(126, 58, 14, 0.34) 55%, transparent 100%),
+    radial-gradient(ellipse 3px 4px at 29% 34%, rgba(255, 238, 200, 0.38) 0%, rgba(118, 52, 12, 0.32) 58%, transparent 100%),
+    radial-gradient(ellipse 5px 3.2px at 42% 18%, rgba(255, 242, 210, 0.4) 0%, rgba(132, 60, 14, 0.32) 55%, transparent 100%),
+    radial-gradient(ellipse 3.6px 3.6px at 61% 27%, rgba(255, 238, 202, 0.42) 0%, rgba(122, 54, 12, 0.34) 58%, transparent 100%),
+    radial-gradient(ellipse 4.6px 2.8px at 81% 24%, rgba(255, 240, 206, 0.38) 0%, rgba(128, 58, 14, 0.34) 58%, transparent 100%),
+    radial-gradient(ellipse 3.2px 4.2px at 21% 56%, rgba(255, 238, 202, 0.36) 0%, rgba(120, 52, 12, 0.32) 58%, transparent 100%),
+    radial-gradient(ellipse 4.8px 3.4px at 36% 71%, rgba(255, 240, 206, 0.4) 0%, rgba(128, 56, 14, 0.32) 56%, transparent 100%),
+    radial-gradient(ellipse 3.4px 2.6px at 58% 63%, rgba(255, 238, 200, 0.38) 0%, rgba(116, 50, 10, 0.3) 58%, transparent 100%),
+    radial-gradient(ellipse 4.4px 3.2px at 74% 58%, rgba(255, 240, 206, 0.42) 0%, rgba(126, 56, 14, 0.34) 56%, transparent 100%),
+    radial-gradient(ellipse 5.2px 3.6px at 84% 76%, rgba(255, 238, 200, 0.4) 0%, rgba(122, 54, 12, 0.34) 58%, transparent 100%),
+    radial-gradient(ellipse 3.6px 2.8px at 24% 82%, rgba(255, 240, 206, 0.38) 0%, rgba(124, 54, 12, 0.32) 58%, transparent 100%),
+    radial-gradient(ellipse 4px 3px at 67% 84%, rgba(255, 240, 206, 0.4) 0%, rgba(126, 56, 14, 0.32) 58%, transparent 100%),
+    /* Grano fino repetido de miga tostada */
+    radial-gradient(circle at 6px 8px, rgba(132, 58, 12, 0.2) 1.2px, transparent 2.6px),
+    radial-gradient(circle at 20px 17px, rgba(108, 46, 8, 0.16) 1.5px, transparent 3px),
+    radial-gradient(circle at 12px 26px, rgba(255, 244, 212, 0.3) 1.1px, transparent 2.4px),
+    /* Tostado dorado intenso en el centro (efecto tostadora) con halo de miga clara cerca de la corteza */
+    radial-gradient(ellipse 68% 64% at 50% 52%, rgba(194, 96, 20, 0.42) 0%, rgba(206, 114, 30, 0.28) 46%, rgba(232, 174, 92, 0.12) 74%, transparent 92%),
+    radial-gradient(ellipse 46% 58% at 28% 54%, rgba(182, 84, 16, 0.26) 0%, transparent 70%),
+    radial-gradient(ellipse 46% 58% at 72% 50%, rgba(182, 84, 16, 0.26) 0%, transparent 70%),
+    linear-gradient(180deg, #f3deb3 0%, #eac788 52%, #e2b56c 100%);
+  background-size:
+    100% 100%, 100% 100%, 100% 100%, 100% 100%, 100% 100%, 100% 100%,
+    100% 100%, 100% 100%, 100% 100%, 100% 100%, 100% 100%, 100% 100%,
+    28px 28px, 34px 32px, 26px 34px,
+    100% 100%, 100% 100%, 100% 100%, 100% 100%;
+  color: #241004;
+  border: 8px solid #6b3610;
+  border-top-left-radius: 28px;
+  border-top-right-radius: 28px;
+  border-bottom-left-radius: 16px;
+  border-bottom-right-radius: 16px;
+  outline: 2px solid rgba(92, 42, 10, 0.72);
+  outline-offset: -3px;
+  box-shadow:
+    inset 0 0 0 4px rgba(140, 74, 24, 0.55),
+    inset 0 0 0 11px rgba(246, 229, 190, 0.52),
+    inset 0 0 26px rgba(96, 44, 10, 0.44),
+    inset 0 0 64px rgba(164, 78, 16, 0.26),
+    0 24px 48px -20px rgba(0, 0, 0, 0.92);
+}
+@media (min-width: 768px) {
+  .book-skin-tostada {
+    background:
+      radial-gradient(ellipse 4.2px 3px at 16% 22%, rgba(255, 240, 206, 0.45) 0%, rgba(126, 58, 14, 0.34) 55%, transparent 100%),
+      radial-gradient(ellipse 3px 4px at 29% 34%, rgba(255, 238, 200, 0.38) 0%, rgba(118, 52, 12, 0.32) 58%, transparent 100%),
+      radial-gradient(ellipse 5px 3.2px at 42% 18%, rgba(255, 242, 210, 0.4) 0%, rgba(132, 60, 14, 0.32) 55%, transparent 100%),
+      radial-gradient(ellipse 3.6px 3.6px at 61% 27%, rgba(255, 238, 202, 0.42) 0%, rgba(122, 54, 12, 0.34) 58%, transparent 100%),
+      radial-gradient(ellipse 4.6px 2.8px at 81% 24%, rgba(255, 240, 206, 0.38) 0%, rgba(128, 58, 14, 0.34) 58%, transparent 100%),
+      radial-gradient(ellipse 3.2px 4.2px at 21% 56%, rgba(255, 238, 202, 0.36) 0%, rgba(120, 52, 12, 0.32) 58%, transparent 100%),
+      radial-gradient(ellipse 4.8px 3.4px at 36% 71%, rgba(255, 240, 206, 0.4) 0%, rgba(128, 56, 14, 0.32) 56%, transparent 100%),
+      radial-gradient(ellipse 3.4px 2.6px at 58% 63%, rgba(255, 238, 200, 0.38) 0%, rgba(116, 50, 10, 0.3) 58%, transparent 100%),
+      radial-gradient(ellipse 4.4px 3.2px at 74% 58%, rgba(255, 240, 206, 0.42) 0%, rgba(126, 56, 14, 0.34) 56%, transparent 100%),
+      radial-gradient(ellipse 5.2px 3.6px at 84% 76%, rgba(255, 238, 200, 0.4) 0%, rgba(122, 54, 12, 0.34) 58%, transparent 100%),
+      radial-gradient(ellipse 3.6px 2.8px at 24% 82%, rgba(255, 240, 206, 0.38) 0%, rgba(124, 54, 12, 0.32) 58%, transparent 100%),
+      radial-gradient(ellipse 4px 3px at 67% 84%, rgba(255, 240, 206, 0.4) 0%, rgba(126, 56, 14, 0.32) 58%, transparent 100%),
+      radial-gradient(circle at 6px 8px, rgba(132, 58, 12, 0.2) 1.2px, transparent 2.6px),
+      radial-gradient(circle at 20px 17px, rgba(108, 46, 8, 0.16) 1.5px, transparent 3px),
+      radial-gradient(circle at 12px 26px, rgba(255, 244, 212, 0.3) 1.1px, transparent 2.4px),
+      /* Dos zonas doradas de tostadora (una en cada página) */
+      radial-gradient(ellipse 36% 64% at 26% 52%, rgba(190, 92, 18, 0.42) 0%, rgba(206, 114, 30, 0.24) 52%, transparent 82%),
+      radial-gradient(ellipse 36% 64% at 74% 52%, rgba(190, 92, 18, 0.42) 0%, rgba(206, 114, 30, 0.24) 52%, transparent 82%),
+      linear-gradient(90deg, #f3deb3 0%, #eccb8f 10%, #e7be77 46%, #b8732a 50%, #e7be77 54%, #eccb8f 90%, #f3deb3 100%);
+    background-size:
+      100% 100%, 100% 100%, 100% 100%, 100% 100%, 100% 100%, 100% 100%,
+      100% 100%, 100% 100%, 100% 100%, 100% 100%, 100% 100%, 100% 100%,
+      28px 28px, 34px 32px, 26px 34px,
+      100% 100%, 100% 100%, 100% 100%;
+  }
+}
+.book-skin-tostada .book-title { color: #3a1704; }
+.book-skin-tostada .book-meta { color: #5c2d0c; border-color: rgba(107, 54, 16, 0.42); }
+.book-skin-tostada .book-dropcap { color: #7c2d08; }
+.book-skin-tostada .book-pill { background: rgba(107, 54, 16, 0.16); color: #3a1704; border-color: rgba(107, 54, 16, 0.44); }
+.book-skin-tostada .book-spine { background: linear-gradient(90deg, transparent, rgba(84, 38, 10, 0.34), transparent); }
+.book-skin-tostada .book-mention { background: rgba(124, 45, 8, 0.15); color: #5c2005; }
+.book-skin-tostada .book-mention:hover { background: rgba(124, 45, 8, 0.25); color: #3a1403; }
+
+/* =====================================================================
+   SKINS DE MAESTRÍA DE PROFESIÓN (12 PROFESIONES · DESBLOQUEABLES AL 300/300)
+   Cada una posee paleta única y detalles/texturas propias de su oficio.
+   ===================================================================== */
+
+/* 1. Alquimia 300: Alambique Áureo — turquesa alquímico + burbujas de elixir y oro filosofal */
+.book-skin-prof_alchemy {
+  background:
+    radial-gradient(circle at 12% 84%, rgba(163, 230, 53, 0.22) 0, rgba(163, 230, 53, 0.22) 5px, transparent 6px),
+    radial-gradient(circle at 16% 72%, rgba(45, 212, 191, 0.22) 0, rgba(45, 212, 191, 0.22) 9px, transparent 10px),
+    radial-gradient(circle at 11% 62%, rgba(250, 204, 21, 0.18) 0, rgba(250, 204, 21, 0.18) 4px, transparent 5px),
+    radial-gradient(circle at 88% 82%, rgba(163, 230, 53, 0.2) 0, rgba(163, 230, 53, 0.2) 7px, transparent 8px),
+    radial-gradient(circle at 84% 68%, rgba(45, 212, 191, 0.18) 0, rgba(45, 212, 191, 0.18) 4px, transparent 5px),
+    radial-gradient(circle at 50% 100%, rgba(20, 184, 166, 0.22), transparent 55%),
+    linear-gradient(180deg, #082026 0%, #071920 58%, #051217 100%);
+  color: #d6f7f2;
+  border: 3px solid #14b8a6;
+  outline: 1px solid rgba(250, 204, 21, 0.35);
+  outline-offset: -8px;
+  box-shadow: inset 0 0 42px rgba(2, 14, 18, 0.75), 0 24px 48px -22px rgba(0, 0, 0, 0.92);
+}
+.book-skin-prof_alchemy .book-title { color: #bef264; }
+.book-skin-prof_alchemy .book-meta { color: #67b8b0; border-color: rgba(45, 212, 191, 0.3); }
+.book-skin-prof_alchemy .book-dropcap { color: #facc15; }
+.book-skin-prof_alchemy .book-pill { background: rgba(20, 184, 166, 0.16); color: #bef264; border-color: rgba(163, 230, 53, 0.42); }
+.book-skin-prof_alchemy .book-spine { background: linear-gradient(90deg, transparent, rgba(2, 12, 16, 0.68), transparent); }
+.book-skin-prof_alchemy .book-mention { background: rgba(163, 230, 53, 0.15); color: #d9f99d; }
+.book-skin-prof_alchemy .book-mention:hover { background: rgba(163, 230, 53, 0.28); color: #ecfccb; }
+
+/* 2. Herrería 300: Yunque de Torio — acero cepillado diagonal, remaches en esquinas y brasas abajo */
+.book-skin-prof_blacksmithing {
+  background:
+    radial-gradient(circle at 18px 18px, rgba(251, 191, 36, 0.5) 0, rgba(251, 191, 36, 0.5) 3px, transparent 4px),
+    radial-gradient(circle at calc(100% - 18px) 18px, rgba(251, 191, 36, 0.5) 0, rgba(251, 191, 36, 0.5) 3px, transparent 4px),
+    radial-gradient(circle at 18px calc(100% - 18px), rgba(251, 191, 36, 0.5) 0, rgba(251, 191, 36, 0.5) 3px, transparent 4px),
+    radial-gradient(circle at calc(100% - 18px) calc(100% - 18px), rgba(251, 191, 36, 0.5) 0, rgba(251, 191, 36, 0.5) 3px, transparent 4px),
+    radial-gradient(ellipse at 50% 104%, rgba(249, 115, 22, 0.34), transparent 52%),
+    repeating-linear-gradient(135deg, rgba(255, 255, 255, 0.025) 0 2px, transparent 2px 10px),
+    linear-gradient(180deg, #211917 0%, #191311 58%, #130c0a 100%);
+  color: #f0e3d8;
+  border: 3px solid #9a5b2c;
+  outline: 2px solid rgba(148, 163, 184, 0.22);
+  outline-offset: -7px;
+  box-shadow: inset 0 0 44px rgba(8, 4, 2, 0.78), 0 24px 48px -22px rgba(0, 0, 0, 0.92);
+}
+.book-skin-prof_blacksmithing .book-title { color: #fbbf24; }
+.book-skin-prof_blacksmithing .book-meta { color: #b5947c; border-color: rgba(249, 115, 22, 0.3); }
+.book-skin-prof_blacksmithing .book-dropcap { color: #fb923c; }
+.book-skin-prof_blacksmithing .book-pill { background: rgba(249, 115, 22, 0.16); color: #fed7aa; border-color: rgba(251, 191, 36, 0.42); }
+.book-skin-prof_blacksmithing .book-spine { background: linear-gradient(90deg, transparent, rgba(5, 2, 1, 0.7), transparent); }
+.book-skin-prof_blacksmithing .book-mention { background: rgba(251, 191, 36, 0.16); color: #fcd34d; }
+.book-skin-prof_blacksmithing .book-mention:hover { background: rgba(251, 191, 36, 0.28); color: #fef3c7; }
+
+/* 3. Ingeniería 300: Plano Gnómico — cuadrícula técnica de cianotipo (24px) + latón dorado */
+.book-skin-prof_engineering {
+  background:
+    linear-gradient(rgba(56, 189, 248, 0.08) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(56, 189, 248, 0.08) 1px, transparent 1px),
+    radial-gradient(circle at 86% 16%, transparent 22px, rgba(245, 197, 66, 0.18) 23px, transparent 25px),
+    radial-gradient(circle at 86% 16%, transparent 36px, rgba(56, 189, 248, 0.16) 37px, transparent 39px),
+    linear-gradient(180deg, #0b2238 0%, #091a2c 58%, #061220 100%);
+  background-size: 24px 24px, 24px 24px, 100% 100%, 100% 100%, 100% 100%;
+  color: #dbeeff;
+  border: 3px solid #c59b32;
+  outline: 1px dashed rgba(56, 189, 248, 0.38);
+  outline-offset: -8px;
+  box-shadow: inset 0 0 42px rgba(3, 10, 18, 0.72), 0 24px 48px -22px rgba(0, 0, 0, 0.92);
+}
+.book-skin-prof_engineering .book-title { color: #f5c542; }
+.book-skin-prof_engineering .book-meta { color: #7ca8cc; border-color: rgba(56, 189, 248, 0.28); }
+.book-skin-prof_engineering .book-dropcap { color: #38bdf8; }
+.book-skin-prof_engineering .book-pill { background: rgba(245, 197, 66, 0.15); color: #fde68a; border-color: rgba(245, 197, 66, 0.42); }
+.book-skin-prof_engineering .book-spine { background: linear-gradient(90deg, transparent, rgba(2, 8, 15, 0.68), transparent); }
+.book-skin-prof_engineering .book-mention { background: rgba(56, 189, 248, 0.16); color: #7dd3fc; }
+.book-skin-prof_engineering .book-mention:hover { background: rgba(56, 189, 248, 0.28); color: #e0f2fe; }
+
+/* 4. Encantamiento 300: Grimorio Rúnico — círculos arcanos concéntricos + polvo estelar */
+.book-skin-prof_enchanting {
+  background:
+    radial-gradient(circle at 18% 18%, transparent 28px, rgba(232, 121, 249, 0.2) 29px, transparent 31px),
+    radial-gradient(circle at 18% 18%, transparent 46px, rgba(192, 132, 252, 0.14) 47px, transparent 49px),
+    radial-gradient(circle at 82% 84%, transparent 24px, rgba(232, 121, 249, 0.18) 25px, transparent 27px),
+    radial-gradient(circle at 76% 24%, rgba(245, 208, 254, 0.45) 0 1.5px, transparent 2.5px),
+    radial-gradient(circle at 26% 78%, rgba(232, 121, 249, 0.4) 0 1.5px, transparent 2.5px),
+    radial-gradient(circle at 50% 0%, rgba(168, 85, 247, 0.2), transparent 55%),
+    linear-gradient(180deg, #1d1035 0%, #150b28 58%, #0f071e 100%);
+  color: #ede4fa;
+  border: 3px solid #a855f7;
+  outline: 1px solid rgba(232, 121, 249, 0.34);
+  outline-offset: -8px;
+  box-shadow: inset 0 0 42px rgba(9, 4, 18, 0.74), 0 24px 48px -22px rgba(0, 0, 0, 0.92);
+}
+.book-skin-prof_enchanting .book-title { color: #f0abfc; }
+.book-skin-prof_enchanting .book-meta { color: #a78bca; border-color: rgba(216, 180, 254, 0.28); }
+.book-skin-prof_enchanting .book-dropcap { color: #e879f9; }
+.book-skin-prof_enchanting .book-pill { background: rgba(232, 121, 249, 0.16); color: #f5d0fe; border-color: rgba(216, 180, 254, 0.42); }
+.book-skin-prof_enchanting .book-spine { background: linear-gradient(90deg, transparent, rgba(6, 2, 14, 0.68), transparent); }
+.book-skin-prof_enchanting .book-mention { background: rgba(216, 180, 254, 0.16); color: #e9d5ff; }
+.book-skin-prof_enchanting .book-mention:hover { background: rgba(216, 180, 254, 0.28); color: #faf5ff; }
+
+/* 5. Sastrería 300: Telar de Paño Rúnico — trama tejida cruzada + pespunte en hilo de oro */
+.book-skin-prof_tailoring {
+  background:
+    repeating-linear-gradient(45deg, rgba(199, 210, 254, 0.035) 0 1px, transparent 1px 10px),
+    repeating-linear-gradient(-45deg, rgba(199, 210, 254, 0.035) 0 1px, transparent 1px 10px),
+    radial-gradient(circle at 78% 14%, rgba(165, 180, 252, 0.16), transparent 52%),
+    linear-gradient(180deg, #181c3a 0%, #12152d 58%, #0c0e20 100%);
+  color: #e6e9fa;
+  border: 3px solid #6366f1;
+  outline: 1.5px dashed rgba(229, 193, 88, 0.48);
+  outline-offset: -9px;
+  box-shadow: inset 0 0 42px rgba(6, 7, 18, 0.72), 0 24px 48px -22px rgba(0, 0, 0, 0.92);
+}
+.book-skin-prof_tailoring .book-title { color: #c7d2fe; }
+.book-skin-prof_tailoring .book-meta { color: #8c95c2; border-color: rgba(229, 193, 88, 0.28); }
+.book-skin-prof_tailoring .book-dropcap { color: #e5c158; }
+.book-skin-prof_tailoring .book-pill { background: rgba(165, 180, 252, 0.15); color: #e0e7ff; border-color: rgba(229, 193, 88, 0.42); }
+.book-skin-prof_tailoring .book-spine { background: linear-gradient(90deg, transparent, rgba(4, 5, 14, 0.66), transparent); }
+.book-skin-prof_tailoring .book-mention { background: rgba(165, 180, 252, 0.16); color: #c7d2fe; }
+.book-skin-prof_tailoring .book-mention:hover { background: rgba(165, 180, 252, 0.28); color: #eef2ff; }
+
+/* 6. Peletería 300: Códice de Cuero Basto — costura de talabartero + veta cálida de cuero */
+.book-skin-prof_leatherworking {
+  background:
+    repeating-linear-gradient(90deg, rgba(234, 182, 118, 0.025) 0 2px, transparent 2px 14px),
+    radial-gradient(circle at 25% 15%, rgba(217, 147, 82, 0.18), transparent 52%),
+    linear-gradient(180deg, #2b1d13 0%, #21160e 58%, #170f09 100%);
+  color: #f2e5d5;
+  border: 3px solid #a6723d;
+  outline: 2px dashed rgba(234, 182, 118, 0.42);
+  outline-offset: -10px;
+  box-shadow: inset 0 0 46px rgba(10, 6, 3, 0.76), 0 24px 48px -22px rgba(0, 0, 0, 0.92);
+}
+.book-skin-prof_leatherworking .book-title { color: #eab676; }
+.book-skin-prof_leatherworking .book-meta { color: #b59472; border-color: rgba(234, 182, 118, 0.28); }
+.book-skin-prof_leatherworking .book-dropcap { color: #d99352; }
+.book-skin-prof_leatherworking .book-pill { background: rgba(217, 147, 82, 0.16); color: #f7d9b5; border-color: rgba(234, 182, 118, 0.42); }
+.book-skin-prof_leatherworking .book-spine { background: linear-gradient(90deg, transparent, rgba(8, 4, 2, 0.68), transparent); }
+.book-skin-prof_leatherworking .book-mention { background: rgba(234, 182, 118, 0.16); color: #f3c892; }
+.book-skin-prof_leatherworking .book-mention:hover { background: rgba(234, 182, 118, 0.28); color: #fdf1e1; }
+
+/* 7. Cocina 300: Recetario del Fogón — guarda sutil a cuadros de taberna + calidez de fogón */
+.book-skin-prof_cooking {
+  background:
+    repeating-linear-gradient(90deg, rgba(251, 146, 60, 0.14) 0 12px, transparent 12px 24px) top / 100% 8px no-repeat,
+    repeating-linear-gradient(90deg, rgba(251, 146, 60, 0.14) 0 12px, transparent 12px 24px) bottom / 100% 8px no-repeat,
+    radial-gradient(circle at 50% 10%, rgba(251, 146, 60, 0.18), transparent 54%),
+    linear-gradient(180deg, #2d1a11 0%, #22140d 58%, #190e09 100%);
+  color: #f6e7d8;
+  border: 3px solid #c26a2b;
+  box-shadow: inset 0 0 42px rgba(12, 5, 2, 0.74), 0 24px 48px -22px rgba(0, 0, 0, 0.92);
+}
+.book-skin-prof_cooking .book-title { color: #fcd34d; }
+.book-skin-prof_cooking .book-meta { color: #c49876; border-color: rgba(251, 146, 60, 0.3); }
+.book-skin-prof_cooking .book-dropcap { color: #fb923c; }
+.book-skin-prof_cooking .book-pill { background: rgba(251, 146, 60, 0.16); color: #fde68a; border-color: rgba(252, 211, 77, 0.42); }
+.book-skin-prof_cooking .book-spine { background: linear-gradient(90deg, transparent, rgba(8, 3, 1, 0.66), transparent); }
+.book-skin-prof_cooking .book-mention { background: rgba(252, 211, 77, 0.16); color: #fde047; }
+.book-skin-prof_cooking .book-mention:hover { background: rgba(252, 211, 77, 0.28); color: #fef9c3; }
+
+/* 8. Primeros Auxilios 300: Bitácora de Campaña — marca de cruz médica carmesí + vendaje diagonal */
+.book-skin-prof_firstaid {
+  background:
+    linear-gradient(rgba(251, 113, 133, 0.14), rgba(251, 113, 133, 0.14)) calc(100% - 34px) 22px / 10px 30px no-repeat,
+    linear-gradient(rgba(251, 113, 133, 0.14), rgba(251, 113, 133, 0.14)) calc(100% - 44px) 32px / 30px 10px no-repeat,
+    repeating-linear-gradient(-45deg, rgba(255, 255, 255, 0.025) 0 6px, transparent 6px 18px),
+    linear-gradient(180deg, #1d2330 0%, #161b26 58%, #10141d 100%);
+  color: #efe9e4;
+  border: 3px solid #be3d56;
+  outline: 1px solid rgba(253, 164, 175, 0.3);
+  outline-offset: -8px;
+  box-shadow: inset 0 0 42px rgba(6, 8, 14, 0.72), 0 24px 48px -22px rgba(0, 0, 0, 0.92);
+}
+.book-skin-prof_firstaid .book-title { color: #fda4af; }
+.book-skin-prof_firstaid .book-meta { color: #9aa5ba; border-color: rgba(251, 113, 133, 0.28); }
+.book-skin-prof_firstaid .book-dropcap { color: #fb7185; }
+.book-skin-prof_firstaid .book-pill { background: rgba(251, 113, 133, 0.15); color: #fecdd3; border-color: rgba(253, 164, 175, 0.42); }
+.book-skin-prof_firstaid .book-spine { background: linear-gradient(90deg, transparent, rgba(4, 6, 10, 0.65), transparent); }
+.book-skin-prof_firstaid .book-mention { background: rgba(251, 113, 133, 0.16); color: #fda4af; }
+.book-skin-prof_firstaid .book-mention:hover { background: rgba(251, 113, 133, 0.28); color: #ffe4e6; }
+
+/* 9. Pesca 300: Bitácora de Alta Mar — ondas de marea abisal, anillos de agua y latón náutico */
+.book-skin-prof_fishing {
+  background:
+    radial-gradient(circle at 82% 82%, transparent 18px, rgba(94, 234, 212, 0.16) 19px, transparent 21px),
+    radial-gradient(circle at 82% 82%, transparent 34px, rgba(56, 189, 248, 0.14) 35px, transparent 37px),
+    radial-gradient(circle at 82% 82%, transparent 50px, rgba(94, 234, 212, 0.1) 51px, transparent 53px),
+    repeating-radial-gradient(circle at 50% 106%, rgba(45, 212, 191, 0.08) 0 14px, transparent 14px 28px),
+    linear-gradient(180deg, #092030 0%, #071926 58%, #04111b 100%);
+  color: #d7f4f7;
+  border: 3px solid #0e7490;
+  outline: 1px solid rgba(251, 191, 36, 0.34);
+  outline-offset: -8px;
+  box-shadow: inset 0 0 44px rgba(2, 10, 18, 0.76), 0 24px 48px -22px rgba(0, 0, 0, 0.92);
+}
+.book-skin-prof_fishing .book-title { color: #5eead4; }
+.book-skin-prof_fishing .book-meta { color: #7db4c7; border-color: rgba(94, 234, 212, 0.26); }
+.book-skin-prof_fishing .book-dropcap { color: #fbbf24; }
+.book-skin-prof_fishing .book-pill { background: rgba(45, 212, 191, 0.15); color: #99f6e4; border-color: rgba(94, 234, 212, 0.42); }
+.book-skin-prof_fishing .book-spine { background: linear-gradient(90deg, transparent, rgba(2, 9, 16, 0.68), transparent); }
+.book-skin-prof_fishing .book-mention { background: rgba(94, 234, 212, 0.16); color: #5eead4; }
+.book-skin-prof_fishing .book-mention:hover { background: rgba(94, 234, 212, 0.28); color: #ccfbf1; }
+
+/* 10. Herboristería 300: Herbario de Loto Negro — ciruela nocturno de Loto Negro + nervaduras salvia */
+.book-skin-prof_herbalism {
+  background:
+    radial-gradient(ellipse at 16% 18%, rgba(192, 132, 252, 0.2) 0, transparent 44%),
+    radial-gradient(ellipse at 86% 84%, rgba(134, 239, 172, 0.16) 0, transparent 46%),
+    repeating-linear-gradient(60deg, rgba(192, 132, 252, 0.03) 0 1px, transparent 1px 16px),
+    linear-gradient(180deg, #1b1228 0%, #150e20 58%, #0f0a17 100%);
+  color: #ece6f5;
+  border: 3px solid #7e3f98;
+  outline: 1px dashed rgba(134, 239, 172, 0.34);
+  outline-offset: -8px;
+  box-shadow: inset 0 0 42px rgba(8, 4, 14, 0.74), 0 24px 48px -22px rgba(0, 0, 0, 0.92);
+}
+.book-skin-prof_herbalism .book-title { color: #d8b4fe; }
+.book-skin-prof_herbalism .book-meta { color: #9c8db5; border-color: rgba(134, 239, 172, 0.26); }
+.book-skin-prof_herbalism .book-dropcap { color: #86efac; }
+.book-skin-prof_herbalism .book-pill { background: rgba(192, 132, 252, 0.15); color: #e9d5ff; border-color: rgba(134, 239, 172, 0.38); }
+.book-skin-prof_herbalism .book-spine { background: linear-gradient(90deg, transparent, rgba(6, 3, 12, 0.66), transparent); }
+.book-skin-prof_herbalism .book-mention { background: rgba(134, 239, 172, 0.15); color: #86efac; }
+.book-skin-prof_herbalism .book-mention:hover { background: rgba(134, 239, 172, 0.26); color: #dcfce7; }
+
+/* 11. Minería 300: Veta de Mitril — vetas diagonales brillantes de mitril sobre roca pizarra */
+.book-skin-prof_mining {
+  background:
+    repeating-linear-gradient(-28deg, transparent 0 38px, rgba(147, 197, 253, 0.08) 38px 40px, transparent 40px 44px, rgba(226, 232, 240, 0.05) 44px 45px),
+    radial-gradient(circle at 75% 12%, rgba(147, 197, 253, 0.16), transparent 52%),
+    linear-gradient(180deg, #1b222c 0%, #141a22 58%, #0e1218 100%);
+  color: #e2e8f0;
+  border: 3px solid #64748b;
+  outline: 1px solid rgba(147, 197, 253, 0.3);
+  outline-offset: -8px;
+  box-shadow: inset 0 0 42px rgba(4, 7, 12, 0.74), 0 24px 48px -22px rgba(0, 0, 0, 0.92);
+}
+.book-skin-prof_mining .book-title { color: #e2e8f0; }
+.book-skin-prof_mining .book-meta { color: #94a3b8; border-color: rgba(148, 163, 184, 0.28); }
+.book-skin-prof_mining .book-dropcap { color: #93c5fd; }
+.book-skin-prof_mining .book-pill { background: rgba(148, 163, 184, 0.16); color: #e2e8f0; border-color: rgba(147, 197, 253, 0.4); }
+.book-skin-prof_mining .book-spine { background: linear-gradient(90deg, transparent, rgba(3, 5, 9, 0.68), transparent); }
+.book-skin-prof_mining .book-mention { background: rgba(147, 197, 253, 0.16); color: #bfdbfe; }
+.book-skin-prof_mining .book-mention:hover { background: rgba(147, 197, 253, 0.28); color: #eff6ff; }
+
+/* 12. Desuello 300: Pergamino de Escamas — trama de escamas de dragón superpuestas + bronce */
+.book-skin-prof_skinning {
+  background:
+    radial-gradient(circle at 50% 0%, transparent 11px, rgba(253, 186, 116, 0.08) 12px, transparent 13px),
+    radial-gradient(circle at 0% 100%, transparent 11px, rgba(248, 113, 113, 0.08) 12px, transparent 13px),
+    radial-gradient(circle at 100% 100%, transparent 11px, rgba(248, 113, 113, 0.08) 12px, transparent 13px),
+    linear-gradient(180deg, #291615 0%, #201110 58%, #160b0a 100%);
+  background-size: 26px 20px, 26px 20px, 26px 20px, 100% 100%;
+  color: #f4e4df;
+  border: 3px solid #a6493d;
+  outline: 1px solid rgba(253, 186, 116, 0.34);
+  outline-offset: -8px;
+  box-shadow: inset 0 0 42px rgba(10, 4, 3, 0.76), 0 24px 48px -22px rgba(0, 0, 0, 0.92);
+}
+.book-skin-prof_skinning .book-title { color: #fdba74; }
+.book-skin-prof_skinning .book-meta { color: #bd8f88; border-color: rgba(248, 113, 113, 0.28); }
+.book-skin-prof_skinning .book-dropcap { color: #f87171; }
+.book-skin-prof_skinning .book-pill { background: rgba(248, 113, 113, 0.15); color: #fecaca; border-color: rgba(253, 186, 116, 0.42); }
+.book-skin-prof_skinning .book-spine { background: linear-gradient(90deg, transparent, rgba(8, 2, 2, 0.68), transparent); }
+.book-skin-prof_skinning .book-mention { background: rgba(253, 186, 116, 0.16); color: #fed7aa; }
+.book-skin-prof_skinning .book-mention:hover { background: rgba(253, 186, 116, 0.28); color: #ffedd5; }
 
 /* Sello estampado "ENTREGADO" del Tablón de Anuncios */
 .board-stamp-delivered {

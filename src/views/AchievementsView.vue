@@ -609,6 +609,12 @@ onMounted(() => loadAchievements())
                 <p class="mt-1 text-xs leading-relaxed text-[#9da7c0]">
                   {{ ach.description }}
                 </p>
+                <p
+                  v-if="ach.rewardLabel"
+                  class="mt-1.5 inline-flex items-center gap-1 rounded-full border border-[#d4af37]/35 bg-[#d4af37]/10 px-2.5 py-0.5 text-[10px] font-semibold text-[#ebd074]"
+                >
+                  ✦ Recompensa: {{ ach.rewardLabel }}
+                </p>
               </div>
 
               <!-- Escudo de Puntos -->

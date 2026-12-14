@@ -147,6 +147,20 @@ export function evaluateAccountProgress({
     'prof-survival-300': { current: survivalAt300, characterName: maxProfChar },
     'prof-poly-4': { current: distinctAt150, characterName: maxProfChar },
 
+    // Maestrías individuales 300/300 (cuentan todos los personajes/alters de la cuenta)
+    'prof-300-alchemy': { current: bestProfById.get('alchemy')?.skill || 0, characterName: bestProfById.get('alchemy')?.charName || '' },
+    'prof-300-blacksmithing': { current: bestProfById.get('blacksmithing')?.skill || 0, characterName: bestProfById.get('blacksmithing')?.charName || '' },
+    'prof-300-engineering': { current: bestProfById.get('engineering')?.skill || 0, characterName: bestProfById.get('engineering')?.charName || '' },
+    'prof-300-enchanting': { current: bestProfById.get('enchanting')?.skill || 0, characterName: bestProfById.get('enchanting')?.charName || '' },
+    'prof-300-tailoring': { current: bestProfById.get('tailoring')?.skill || 0, characterName: bestProfById.get('tailoring')?.charName || '' },
+    'prof-300-leatherworking': { current: bestProfById.get('leatherworking')?.skill || 0, characterName: bestProfById.get('leatherworking')?.charName || '' },
+    'prof-300-cooking': { current: bestProfById.get('cooking')?.skill || 0, characterName: bestProfById.get('cooking')?.charName || '' },
+    'prof-300-firstaid': { current: bestProfById.get('firstaid')?.skill || 0, characterName: bestProfById.get('firstaid')?.charName || '' },
+    'prof-300-fishing': { current: bestProfById.get('fishing')?.skill || 0, characterName: bestProfById.get('fishing')?.charName || '' },
+    'prof-300-herbalism': { current: bestProfById.get('herbalism')?.skill || 0, characterName: bestProfById.get('herbalism')?.charName || '' },
+    'prof-300-mining': { current: bestProfById.get('mining')?.skill || 0, characterName: bestProfById.get('mining')?.charName || '' },
+    'prof-300-skinning': { current: bestProfById.get('skinning')?.skill || 0, characterName: bestProfById.get('skinning')?.charName || '' },
+
     'gear-uncommon-all': { current: bestUncommonPlus, characterName: bestUncommonChar },
     'gear-rare-8': { current: bestRarePlus, characterName: bestRareChar },
     'gear-epic-1': { current: epicCount > 0 ? 1 : 0, characterName: epicChar },

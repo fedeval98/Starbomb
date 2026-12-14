@@ -1,9 +1,17 @@
 <script setup>
 import { ref, computed, onMounted, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { ArrowLeft, Plus, Pencil, Upload, Save, X, Check, Trash2, BookOpen, Swords, Users, Shield } from 'lucide-vue-next'
+import { ArrowLeft, Plus, Pencil, Upload, Save, X, Check, Trash2, BookOpen, Swords, Users, Shield, SmilePlus } from 'lucide-vue-next'
 import { apiFetch, uploadImage } from '@/lib/api'
-import { BOOK_FORMATS, BOOK_SKINS, WOW_RACES, getClassesForRace, matchAllianceRaceClass } from '@/lib/skins'
+import {
+  BASE_BOOK_SKINS,
+  BOOK_FORMATS,
+  PROFESSION_BOOK_SKINS,
+  WOW_RACES,
+  getClassesForRace,
+  isBookSkinUnlocked,
+  matchAllianceRaceClass,
+} from '@/lib/skins'
 import { extractMentionedCharacters } from '@/lib/mentions'
 import { wowClassColorClass } from '@/lib/wowhead'
 import { useAuthStore } from '@/stores/auth'
@@ -19,9 +27,122 @@ const chapters = ref([])
 const mentionDirectory = ref([])
 const adminUsers = ref([])
 const canEdit = ref(false)
+const ownerMaxedProfessions = ref([])
+const effectiveMaxedProfessions = computed(() => {
+  const set = new Set([
+    ...(ownerMaxedProfessions.value || []),
+    ...(auth.user?.maxed_professions || []),
+  ])
+  return Array.from(set)
+})
 const activeSkin = ref('pergamino')
 const bookSpreadRef = ref(null)
 const chaptersListRef = ref(null)
+
+// Reacciones estilo Discord sobre el libro
+const REACTION_EMOTES = [
+  { emote: '👍', label: 'Me gustó' },
+  { emote: '❤️', label: 'Me encantó' },
+  { emote: '🔥', label: 'Épico' },
+  { emote: '😂', label: 'Qué risa' },
+  { emote: '😮', label: 'Sorprendente' },
+  { emote: '😢', label: 'Emotivo' },
+  { emote: '⚔️', label: '¡Por la Alianza!' },
+  { emote: '👎', label: 'No me gustó' },
+]
+const reactions = ref([])
+const chapterReactions = ref({})
+const showReactionPicker = ref(false)
+const togglingEmote = ref('')
+
+const activeChapter = computed(() => bookSpreadRef.value?.activeChapter || null)
+
+const activeReactions = computed(() => {
+  if (activeChapter.value?.id) {
+    return chapterReactions.value[activeChapter.value.id] || []
+  }
+  return reactions.value || []
+})
+
+const activeReactionScopeLabel = computed(() => {
+  if (activeChapter.value) {
+    return `Capítulo: ${activeChapter.value.title}`
+  }
+  return 'Portada del Grimorio'
+})
+
+const reactionsByEmote = computed(() => {
+  const map = {}
+  for (const r of activeReactions.value || []) {
+    map[r.emote] = r
+  }
+  return map
+})
+
+const totalReactionsCount = computed(() =>
+  (activeReactions.value || []).reduce((acc, r) => acc + Number(r.count || 0), 0),
+)
+
+watch(
+  () => activeChapter.value?.id,
+  () => {
+    showReactionPicker.value = false
+  },
+)
+
+function reactionTooltip(r) {
+  const meta = REACTION_EMOTES.find((e) => e.emote === r.emote)
+  const label = meta?.label || r.emote
+  if (!r.users?.length) return label
+  const list = r.users.join(', ')
+  const extra = r.count > r.users.length ? ` y ${r.count - r.users.length} más` : ''
+  return `${label} · ${list}${extra}`
+}
+
+async function toggleReaction(emote) {
+  if (!character.value) return
+  if (!auth.isAuthenticated) {
+    flashStatus('Iniciá sesión para dejar tu reacción.')
+    return
+  }
+  if (togglingEmote.value) return
+  togglingEmote.value = emote
+  error.value = ''
+  try {
+    const chap = activeChapter.value
+    if (chap?.id) {
+      const res = await apiFetch(
+        `/api/chapters/${encodeURIComponent(chap.id)}/reactions`,
+        {
+          method: 'POST',
+          body: { emote },
+        },
+      )
+      if (Array.isArray(res?.reactions)) {
+        chapterReactions.value = {
+          ...chapterReactions.value,
+          [chap.id]: res.reactions,
+        }
+      }
+    } else {
+      const res = await apiFetch(
+        `/api/books/${encodeURIComponent(character.value.id)}/reactions`,
+        {
+          method: 'POST',
+          body: { emote },
+        },
+      )
+      if (Array.isArray(res?.reactions)) {
+        reactions.value = res.reactions
+      }
+    }
+    showReactionPicker.value = false
+  } catch (err) {
+    error.value = err.message || 'No se pudo guardar tu reacción.'
+  } finally {
+    togglingEmote.value = ''
+  }
+}
 
 const mentionedCharacters = computed(() =>
   extractMentionedCharacters(character.value, chapters.value, mentionDirectory.value),
@@ -85,6 +206,14 @@ async function loadBook(force = false) {
     chapters.value = data.chapters || []
     mentionDirectory.value = mentionsRes?.directory || []
     canEdit.value = Boolean(data.canEdit)
+    ownerMaxedProfessions.value = Array.isArray(data.ownerMaxedProfessions)
+      ? data.ownerMaxedProfessions
+      : []
+    reactions.value = Array.isArray(data.reactions) ? data.reactions : []
+    chapterReactions.value =
+      data.chapterReactions && typeof data.chapterReactions === 'object'
+        ? data.chapterReactions
+        : {}
     activeSkin.value = data.character.book_skin || 'pergamino'
   } catch (err) {
     error.value = err.message || 'No se pudo abrir el libro.'
@@ -444,12 +573,128 @@ onMounted(loadBook)
           :can-save-skin="canEdit"
           :can-edit-chapters="canEdit"
           :saving-skin="savingSkin"
+          :maxed-professions="effectiveMaxedProfessions"
           :enable-keyboard-nav="true"
           :fit-viewport="true"
           @select-skin="handleSelectSkin"
           @edit-chapter="openEditChapter"
           @delete-chapter="deleteChapter"
         />
+
+        <!-- Barra de reacciones estilo Discord (por capítulo actual o portada) -->
+        <div
+          class="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-white/10 pt-3.5"
+          :aria-label="`Reacciones de ${activeReactionScopeLabel}`"
+        >
+          <div class="flex flex-wrap items-center gap-1.5">
+            <span
+              class="mr-1 inline-flex items-center gap-1 rounded-md border border-[#d4af37]/30 bg-[#d4af37]/10 px-2 py-0.5 text-[11px] font-semibold text-[#ebd074]"
+            >
+              {{ activeReactionScopeLabel }}
+            </span>
+
+            <!-- Reacciones activas -->
+            <button
+              v-for="r in activeReactions"
+              :key="r.emote"
+              type="button"
+              :disabled="togglingEmote === r.emote"
+              :aria-pressed="r.reactedByMe"
+              :title="reactionTooltip(r)"
+              class="inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-semibold transition disabled:opacity-50"
+              :class="
+                r.reactedByMe
+                  ? 'border-[#ebd074] bg-[#d4af37]/20 text-[#f7e29c] shadow-[0_0_12px_-4px_rgba(212,175,55,0.7)]'
+                  : 'border-white/12 bg-[#0b1020]/85 text-[#d7deef] hover:border-[#d4af37]/45 hover:bg-[#141e36]'
+              "
+              @click="toggleReaction(r.emote)"
+            >
+              <span class="text-sm leading-none">{{ r.emote }}</span>
+              <span class="font-mono text-[11px] tabular-nums">{{ r.count }}</span>
+            </button>
+
+            <!-- Accesos rápidos 👍 / 👎 si todavía no tienen votos -->
+            <template v-if="activeReactions.length === 0">
+              <button
+                type="button"
+                :disabled="togglingEmote === '👍'"
+                title="Me gustó"
+                aria-label="Reaccionar con Me gustó"
+                class="inline-flex items-center gap-1 rounded-full border border-white/12 bg-[#0b1020]/75 px-2.5 py-1 text-xs font-medium text-[#b7c0d8] transition hover:border-[#d4af37]/45 hover:text-[#f7e29c] disabled:opacity-50"
+                @click="toggleReaction('👍')"
+              >
+                <span class="text-sm leading-none">👍</span>
+                <span>Me gustó</span>
+              </button>
+              <button
+                type="button"
+                :disabled="togglingEmote === '👎'"
+                title="No me gustó"
+                aria-label="Reaccionar con No me gustó"
+                class="inline-flex items-center gap-1 rounded-full border border-white/12 bg-[#0b1020]/75 px-2.5 py-1 text-xs font-medium text-[#b7c0d8] transition hover:border-rose-400/45 hover:text-rose-200 disabled:opacity-50"
+                @click="toggleReaction('👎')"
+              >
+                <span class="text-sm leading-none">👎</span>
+              </button>
+            </template>
+
+            <!-- Botón + estilo Discord para abrir selector completo de emotes -->
+            <div class="relative">
+              <button
+                type="button"
+                :aria-expanded="showReactionPicker"
+                aria-label="Agregar reacción"
+                title="Agregar reacción"
+                class="inline-flex items-center gap-1 rounded-full border border-dashed border-white/20 bg-white/5 px-2.5 py-1 text-xs font-medium text-[#9da7c0] transition hover:border-[#ebd074]/60 hover:bg-[#d4af37]/12 hover:text-[#ebd074]"
+                @click="showReactionPicker = !showReactionPicker"
+              >
+                <SmilePlus class="h-3.5 w-3.5" aria-hidden="true" />
+                <span>{{ activeReactions.length > 0 ? '+' : 'Más emotes' }}</span>
+              </button>
+
+              <div
+                v-if="showReactionPicker"
+                class="absolute bottom-full left-0 z-30 mb-2 flex flex-wrap items-center gap-1 rounded-2xl border border-[#d4af37]/40 bg-[#0d1324]/95 p-2 shadow-[0_14px_34px_rgba(0,0,0,0.65)] backdrop-blur-md"
+                style="min-width: 248px"
+                role="menu"
+                aria-label="Elegir emote de reacción"
+              >
+                <button
+                  v-for="item in REACTION_EMOTES"
+                  :key="item.emote"
+                  type="button"
+                  role="menuitem"
+                  :title="item.label"
+                  :aria-label="item.label"
+                  class="flex h-9 w-9 items-center justify-center rounded-xl border text-base transition hover:scale-110"
+                  :class="
+                    reactionsByEmote[item.emote]?.reactedByMe
+                      ? 'border-[#ebd074] bg-[#d4af37]/25'
+                      : 'border-transparent bg-white/5 hover:border-[#d4af37]/45 hover:bg-white/10'
+                  "
+                  @click="toggleReaction(item.emote)"
+                >
+                  {{ item.emote }}
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div class="text-[11px] text-[#8d98b5]">
+            <template v-if="totalReactionsCount > 0">
+              {{ totalReactionsCount }} {{ totalReactionsCount === 1 ? 'reacción' : 'reacciones' }}
+            </template>
+            <template v-else-if="auth.isAuthenticated">
+              {{ activeChapter ? '¿Qué te pareció este capítulo? Dejá tu emote' : '¿Qué te pareció este grimorio? Dejá tu emote' }}
+            </template>
+            <template v-else>
+              <RouterLink to="/acceso" class="text-[#ebd074] underline decoration-dotted underline-offset-2 hover:text-white">
+                Iniciá sesión
+              </RouterLink>
+              para reaccionar
+            </template>
+          </div>
+        </div>
       </div>
 
       <!-- Gestor de Capítulos para el autor / oficiales -->
@@ -878,7 +1123,21 @@ onMounted(loadBook)
           <div>
             <label for="meta-skin" class="mb-1 block text-xs font-semibold text-[#c9d1e4]">Skin del libro</label>
             <select id="meta-skin" v-model="metaForm.book_skin" class="grimorio-input">
-              <option v-for="s in BOOK_SKINS" :key="s.id" :value="s.id">{{ s.name }}</option>
+              <optgroup label="Skins clásicos">
+                <option v-for="s in BASE_BOOK_SKINS" :key="s.id" :value="s.id">{{ s.name }}</option>
+              </optgroup>
+              <optgroup label="Maestría de Profesión (300/300)">
+                <option
+                  v-for="s in PROFESSION_BOOK_SKINS"
+                  :key="s.id"
+                  :value="s.id"
+                  :disabled="!isBookSkinUnlocked(s, effectiveMaxedProfessions)"
+                >
+                  {{ s.name }} ({{ s.requiresProfessionName }} 300){{
+                    isBookSkinUnlocked(s, effectiveMaxedProfessions) ? '' : ' 🔒'
+                  }}
+                </option>
+              </optgroup>
             </select>
           </div>
           <div>

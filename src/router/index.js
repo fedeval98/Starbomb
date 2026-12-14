@@ -81,13 +81,49 @@ const router = createRouter({
       component: () => import('@/views/AuthView.vue'),
       meta: { title: 'Ingresar — Starbomb Guild' },
     },
+    {
+      path: '/metrics',
+      name: 'metrics',
+      component: () => import('@/views/MetricsView.vue'),
+      meta: { title: 'Panel de Métricas — Starbomb Guild' },
+    },
   ],
 })
+
+let lastTrackedPath = ''
+let lastTrackedAt = 0
+
+function trackPageHit(to) {
+  if (typeof window === 'undefined' || typeof fetch !== 'function') return
+  const path = String(to?.path || '/')
+  if (path.startsWith('/metrics')) return
+  const now = Date.now()
+  if (path === lastTrackedPath && now - lastTrackedAt < 2500) return
+  lastTrackedPath = path
+  lastTrackedAt = now
+
+  try {
+    fetch('/api/metrics/hit', {
+      method: 'POST',
+      credentials: 'include',
+      keepalive: true,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        path,
+        route_name: String(to?.name || ''),
+        referrer: typeof document !== 'undefined' ? document.referrer || '' : '',
+      }),
+    }).catch(() => {})
+  } catch {
+    // No bloquear navegación si falla telemetría
+  }
+}
 
 router.afterEach((to) => {
   if (typeof document !== 'undefined') {
     document.title = to.meta?.title || DEFAULT_TITLE
   }
+  trackPageHit(to)
 })
 
 export default router

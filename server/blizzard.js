@@ -1035,15 +1035,29 @@ export async function resolveMissingItemIcons(env, itemIds, maxFetch = 18) {
   return iconMap
 }
 
+function fnv1aHex(str) {
+  let hash = 0x811c9dc5
+  const s = String(str || '')
+  for (let i = 0; i < s.length; i += 1) {
+    hash ^= s.charCodeAt(i)
+    hash = Math.imul(hash, 0x01000193)
+  }
+  return (hash >>> 0).toString(16).padStart(8, '0')
+}
+
 /**
  * Compara el estado anterior vs actual de un personaje de la hermandad y genera
  * entradas limpias para el historial de Crónicas (nivel, profesiones, equipo, rango, ingreso).
+ * Usa IDs determinísticos (sin timestamp aleatorio) para que `INSERT OR IGNORE` impida duplicados.
  */
 export function buildCharacterChronicleEntries(member, prev, nextProfs, nextEquip, syncedAt, hadPriorGuildSync) {
   const entries = []
   const avatar = member.nextAvatar || ''
-  const makeEntry = (suffix, category, content) => ({
-    id: `blz-${member.nameKey.replace(/[^a-z0-9]+/g, '-')}-${suffix}-${Date.now().toString(36)}`,
+  const safeKey = member.nameKey.replace(/[^a-z0-9]+/g, '-')
+  const makeEntry = (suffix, category, content, deterministic = false) => ({
+    id: deterministic
+      ? `blz-${safeKey}-${suffix}`
+      : `blz-${safeKey}-${suffix}-${fnv1aHex(content)}`,
     author_name: 'Blizzard · WoW Forever',
     author_avatar: avatar,
     character_tag: member.displayName,
@@ -1059,7 +1073,7 @@ export function buildCharacterChronicleEntries(member, prev, nextProfs, nextEqui
         .filter(Boolean)
         .join(' · ')
       entries.push(
-        makeEntry('join', 'taberna', `¡Se unió a la hermandad Starbomb! (${meta})`),
+        makeEntry('join', 'taberna', `¡Se unió a la hermandad Starbomb! (${meta})`, true),
       )
     }
     return entries
@@ -1079,6 +1093,7 @@ export function buildCharacterChronicleEntries(member, prev, nextProfs, nextEqui
         `lvl-${member.level}`,
         'progreso',
         `${levelText}${meta ? ` · ${meta}` : ''}`,
+        true,
       ),
     )
   }
@@ -1151,7 +1166,12 @@ export function buildCharacterChronicleEntries(member, prev, nextProfs, nextEqui
     const rankName = guildRankTitle(member.guildRank)
     if (rankName) {
       entries.push(
-        makeEntry('rank', 'taberna', `¡Ascendió al rango de ${rankName} en la hermandad Starbomb!`),
+        makeEntry(
+          `rank-${member.guildRank}`,
+          'taberna',
+          `¡Ascendió al rango de ${rankName} en la hermandad Starbomb!`,
+          true,
+        ),
       )
     }
   }
@@ -1178,6 +1198,46 @@ export async function syncBlizzardGuildRoster(env) {
       message: 'Faltan configurar BLIZZARD_CLIENT_ID y BLIZZARD_CLIENT_SECRET.',
     }
   }
+
+  // Lock liviano en D1 (TTL 45s) para evitar carreras entre cron */5 y visitas simultáneas
+  try {
+    const lockRow = await env.DB.prepare(
+      "SELECT value FROM guild_meta WHERE key = 'blz_sync_lock'",
+    ).first()
+    if (lockRow?.value) {
+      const lockAgeMs = Date.now() - new Date(lockRow.value).getTime()
+      if (Number.isFinite(lockAgeMs) && lockAgeMs >= 0 && lockAgeMs < 45_000) {
+        return {
+          synced: false,
+          skipped: true,
+          membersCount: 0,
+          professionsFetched: 0,
+          avatarsFetched: 0,
+          equipmentFetched: 0,
+          chroniclesCreated: 0,
+          message: 'Sincronización ya en curso.',
+        }
+      }
+    }
+    await env.DB.prepare(
+      "INSERT OR REPLACE INTO guild_meta (key, value) VALUES ('blz_sync_lock', ?)",
+    )
+      .bind(new Date().toISOString())
+      .run()
+  } catch {
+    // Continuar si guild_meta todavía no responde
+  }
+
+  try {
+    return await runSyncBlizzardGuildRosterLocked(env)
+  } finally {
+    await env.DB.prepare("DELETE FROM guild_meta WHERE key = 'blz_sync_lock'")
+      .run()
+      .catch(() => {})
+  }
+}
+
+async function runSyncBlizzardGuildRosterLocked(env) {
 
   const region = String(env.BLIZZARD_REGION || 'eu').trim().toLowerCase()
   const guildSlug = String(env.BLIZZARD_GUILD_SLUG || 'starbomb').trim().toLowerCase()
@@ -1486,6 +1546,13 @@ export async function syncBlizzardGuildRoster(env) {
     }
     const trimmedRecent = prevRecent.slice(0, 12)
 
+    // Solo avanzar updated_at cuando realmente se consultaron profesiones o equipo de este PJ,
+    // para que la rotación por antigüedad recorra TODOS los miembros de la hermandad sin dejar rezagados.
+    const wasDeepSynced = profResults.has(m.nameKey) || equipResults.has(m.nameKey)
+    const nextUpdatedAt = wasDeepSynced
+      ? syncedAt
+      : prev?.updated_at || '1970-01-01T00:00:00.000Z'
+
     statements.push(
       env.DB.prepare(
         `INSERT INTO tracked_characters
@@ -1527,7 +1594,7 @@ export async function syncBlizzardGuildRoster(env) {
         Math.max(Number(prev?.events_count || 0), trimmedRecent.length),
         syncedAt,
         prevOwner,
-        syncedAt,
+        nextUpdatedAt,
       ),
     )
   }

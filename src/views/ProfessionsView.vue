@@ -31,6 +31,8 @@ import {
   Users,
   UserPlus,
   UserMinus,
+  Search,
+  Pencil,
 } from 'lucide-vue-next'
 import { apiFetch } from '@/lib/api'
 import {
@@ -52,6 +54,7 @@ import {
 } from '@/lib/professions/recipes'
 import {
   optimizeProfessionRoute,
+  computeRecipeCraftCost,
   formatWowGold,
   getReagentPrice,
 } from '@/lib/professions/optimizer'
@@ -226,9 +229,13 @@ const PROFESSION_GUILD_FALLBACK = {
 
 const professionGuilds = ref({})
 const myAccountCharacters = ref([])
+const allRosterCharacters = ref([])
 const joinCharacterName = ref('')
 const showJoinPicker = ref(false)
 const joiningGuild = ref(false)
+const editingLeader = ref(false)
+const selectedNewLeader = ref('')
+const savingLeader = ref(false)
 
 function normalizeCharKey(raw) {
   return String(raw || '')
@@ -286,19 +293,117 @@ async function loadProfessionGuilds() {
   }
 }
 
+const myActiveProfessionEntry = computed(() => {
+  if (!auth.isMember) return null
+  const profId = selectedId.value
+  const mainKey = normalizeCharKey(auth.displayName || '')
+  let best = null
+  for (const ch of myAccountCharacters.value) {
+    const prof = (ch.professions || []).find((p) => p?.id === profId || p?.guideId === profId)
+    if (!prof || Number(prof.skill || 0) <= 0) continue
+    const candidate = {
+      characterName: ch.name,
+      characterKey: ch.name_key,
+      skill: Math.max(1, Math.min(300, Math.round(Number(prof.skill) || 0))),
+      maxSkill: Math.max(75, Math.round(Number(prof.maxSkill) || 300)),
+      isMain: ch.name_key === mainKey,
+    }
+    if (
+      !best ||
+      (candidate.isMain && !best.isMain) ||
+      (candidate.isMain === best.isMain && candidate.skill > best.skill)
+    ) {
+      best = candidate
+    }
+  }
+  return best
+})
+
+function applyProfileSkillForProfession(profId, { respectQueryFrom = false } = {}) {
+  if (respectQueryFrom && route.query.from !== undefined) return
+  if (!auth.isMember) {
+    fromSkill.value = 1
+    toSkill.value = 300
+    return
+  }
+  const mainKey = normalizeCharKey(auth.displayName || '')
+  let best = null
+  for (const ch of myAccountCharacters.value) {
+    const prof = (ch.professions || []).find((p) => p?.id === profId || p?.guideId === profId)
+    if (!prof || Number(prof.skill || 0) <= 0) continue
+    const skill = Math.max(1, Math.min(300, Math.round(Number(prof.skill) || 0)))
+    const isMain = ch.name_key === mainKey
+    if (!best || (isMain && !best.isMain) || (isMain === best.isMain && skill > best.skill)) {
+      best = { skill, isMain }
+    }
+  }
+  if (best && best.skill >= 1 && best.skill < 300) {
+    fromSkill.value = best.skill
+    toSkill.value = 300
+  } else {
+    fromSkill.value = 1
+    toSkill.value = 300
+  }
+}
+
 async function loadMyAccountCharacters() {
   if (!auth.isMember || !auth.user?.id) return
   try {
     const data = await apiFetch('/api/members')
+    const rosterByKey = new Map()
+    for (const m of data.members || []) {
+      for (const c of m.characters || []) {
+        const k = c.name_key || normalizeCharKey(c.name)
+        if (!k || rosterByKey.has(k)) continue
+        rosterByKey.set(k, {
+          name: c.name,
+          name_key: k,
+          class_name: c.class_name || '',
+        })
+      }
+    }
+    for (const u of data.unlinkedTracked || []) {
+      const k = u.name_key || normalizeCharKey(u.display_name)
+      if (!k || rosterByKey.has(k)) continue
+      rosterByKey.set(k, {
+        name: u.display_name,
+        name_key: k,
+        class_name: u.class_name || '',
+      })
+    }
+    allRosterCharacters.value = Array.from(rosterByKey.values()).sort((a, b) =>
+      a.name.localeCompare(b.name, 'es'),
+    )
+
     const me = (data.members || []).find((m) => m.id === auth.user.id)
-    myAccountCharacters.value = (me?.characters || []).map((c) => ({
+    const chars = (me?.characters || []).map((c) => ({
       name: c.name,
       name_key: c.name_key || normalizeCharKey(c.name),
       class_name: c.class_name || '',
+      professions: Array.isArray(c.professions) ? c.professions : [],
     }))
-    if (!joinCharacterName.value) {
-      joinCharacterName.value = myAccountCharacters.value[0]?.name || auth.displayName || ''
+
+    // Si el personaje principal de la cuenta figura en unlinkedTracked, incluir también sus profesiones
+    const mainKey = normalizeCharKey(auth.displayName || '')
+    if (mainKey && !chars.some((c) => c.name_key === mainKey)) {
+      const unlinkedMain = (data.unlinkedTracked || []).find(
+        (u) => (u.name_key || normalizeCharKey(u.display_name)) === mainKey,
+      )
+      if (unlinkedMain) {
+        chars.unshift({
+          name: unlinkedMain.display_name,
+          name_key: mainKey,
+          class_name: unlinkedMain.class_name || '',
+          professions: Array.isArray(unlinkedMain.professions) ? unlinkedMain.professions : [],
+        })
+      }
     }
+
+    myAccountCharacters.value = chars
+    if (!joinCharacterName.value) {
+      joinCharacterName.value = chars[0]?.name || auth.displayName || ''
+    }
+    applyProfileSkillForProfession(selectedId.value, { respectQueryFrom: true })
   } catch {
     joinCharacterName.value = auth.displayName || ''
   }
@@ -316,6 +421,42 @@ async function handleJoinClick() {
   }
   await joinActiveProfessionGuild(joinCharacterName.value || auth.displayName || '')
 }
+
+function openLeaderEditor() {
+  if (!auth.isAdmin || !activeProfessionGuild.value) return
+  const current = activeProfessionGuild.value.leaders?.[0]
+  selectedNewLeader.value = current?.name || allRosterCharacters.value[0]?.name || ''
+  editingLeader.value = true
+}
+
+async function saveProfessionGuildLeader() {
+  if (!auth.isAdmin || !activeProfessionGuild.value) return
+  const chosen = String(selectedNewLeader.value || '').trim()
+  if (!chosen) return
+  savingLeader.value = true
+  errorMessage.value = ''
+  statusMessage.value = ''
+  try {
+    const res = await apiFetch(
+      `/api/professions/guilds/${encodeURIComponent(activeProfessionGuild.value.id)}/leader`,
+      {
+        method: 'PUT',
+        body: { character_name: chosen },
+      },
+    )
+    if (res?.guilds) professionGuilds.value = res.guilds
+    editingLeader.value = false
+    statusMessage.value = `Nuevo líder del gremio de ${activeProfession.value.name}: ${res?.leader || chosen}.`
+  } catch (err) {
+    errorMessage.value = err.message || 'No se pudo cambiar al líder del gremio.'
+  } finally {
+    savingLeader.value = false
+  }
+}
+
+watch(selectedId, () => {
+  editingLeader.value = false
+})
 
 async function joinActiveProfessionGuild(charName) {
   if (!activeProfessionGuild.value) return
@@ -535,7 +676,10 @@ function selectProfession(id) {
   }
   expandedAlts.value = {}
   showJoinPicker.value = false
-  router.replace({ query: { ...route.query, p: id } }).catch(() => {})
+  applyProfileSkillForProfession(id)
+  const nextQuery = { ...route.query, p: id }
+  delete nextQuery.from
+  router.replace({ query: nextQuery }).catch(() => {})
 }
 
 function applyBracketPreset(start, end) {
@@ -650,12 +794,198 @@ function colorTextLabel(startColor, endColor) {
   return `${map[startColor] || 'Naranja'} → ${map[endColor] || 'Amarillo'}`
 }
 
-function sourceBadge(source) {
-  if (source === 'trainer') return { text: 'Instructor', cls: 'border-white/15 bg-white/5 text-[#c3cbe0]' }
+// Buscador global de recetas (quién la enseña/vende, ubicación Wowhead y precio AH vivo)
+// Carga lazy del archivo completo de WoW Forever (797 diseños/recetas adicionales + alias esMX) al buscar
+const recipeSearchQuery = ref('')
+const recipeSearchScope = ref('all') // 'all' | 'current'
+const archiveData = ref(null)
+const loadingArchive = ref(false)
+
+async function ensureRecipeArchive() {
+  if (archiveData.value || loadingArchive.value) return
+  loadingArchive.value = true
+  try {
+    const mod = await import('@/lib/professions/recipeArchive')
+    archiveData.value = {
+      recipes: mod.ARCHIVE_RECIPES || [],
+      reagents: mod.ARCHIVE_REAGENTS || {},
+      esMxBySpell: mod.ESMX_SPELL_NAMES || {},
+    }
+  } catch {
+    archiveData.value = { recipes: [], reagents: {}, esMxBySpell: {} }
+  } finally {
+    loadingArchive.value = false
+  }
+}
+
+watch(recipeSearchQuery, (val) => {
+  if (String(val || '').trim().length >= 1 && !archiveData.value) {
+    ensureRecipeArchive()
+  }
+})
+
+const totalCatalogRecipes = computed(
+  () =>
+    CRAFTING_PROFESSIONS.reduce((acc, p) => acc + (p.recipes?.length || 0), 0) +
+    (archiveData.value ? archiveData.value.recipes.length : 1731),
+)
+
+function lookupReagentMeta(itemId) {
+  return REAGENTS[itemId] || archiveData.value?.reagents?.[itemId] || null
+}
+
+function computeArchiveRecipeCost(recipe, priceMap) {
+  let grossCopper = 0
+  for (const [itemId, qty] of recipe.mats || []) {
+    const meta = lookupReagentMeta(itemId)
+    let unit
+    if (meta?.vendor) {
+      unit = meta.defaultPrice
+    } else {
+      const live = priceMap[itemId] ?? priceMap[String(itemId)]
+      unit =
+        typeof live === 'number' && Number.isFinite(live) && live > 0
+          ? live
+          : meta?.defaultPrice || 100
+    }
+    grossCopper += unit * qty
+  }
+  const vendorSell = recipe.vendorSell || 0
+  return { grossCopper, vendorSell, netCopper: Math.max(0, grossCopper - vendorSell) }
+}
+
+function normalizeSearchText(str) {
+  return String(str || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .trim()
+}
+
+function resolveRecipeSourceNpcs(recipe, profession = activeProfession.value) {
+  if (!recipe) return []
+  if (Array.isArray(recipe.sourceNpcs) && recipe.sourceNpcs.length > 0) {
+    return recipe.sourceNpcs
+  }
+  if (recipe.source !== 'trainer') return []
+  const trainers = profession?.trainers || []
+  const learnSkill = Number(recipe.orange || 0)
+  if (learnSkill >= 200) {
+    const artisan = trainers.find((t) => t.tier === 'artisan')
+    if (artisan?.npcs?.length) return artisan.npcs
+  } else if (learnSkill >= 150) {
+    const expert = trainers.find((t) => t.tier === 'expert')
+    if (expert?.npcs?.length) return expert.npcs
+  }
+  return []
+}
+
+function resolveRecipeDisplayNpcs(recipe, profession) {
+  const fixed = resolveRecipeSourceNpcs(recipe, profession)
+  if (fixed.length > 0) return { npcs: fixed, isFixed: true }
+  if (recipe?.source === 'trainer') {
+    const trainers = profession?.trainers || []
+    const base =
+      trainers.find((t) => t.tier === 'journeyman') ||
+      trainers.find((t) => t.tier === 'apprentice')
+    return { npcs: base?.npcs || [], isFixed: false }
+  }
+  return { npcs: [], isFixed: false }
+}
+
+function sourceBadge(recipe, profession = activeProfession.value) {
+  const source = typeof recipe === 'string' ? recipe : recipe?.source
+  if (source === 'trainer') {
+    const fixedNpcs = typeof recipe === 'object' ? resolveRecipeSourceNpcs(recipe, profession) : []
+    if (fixedNpcs.length > 0) {
+      return {
+        text: 'Instructor fijo',
+        cls: 'border-[#d4af37]/40 bg-[#d4af37]/12 text-[#ebd074]',
+      }
+    }
+    const profName = profession?.name || 'Profesión'
+    return {
+      text: `Instructor de ${profName}`,
+      cls: 'border-white/15 bg-white/5 text-[#c3cbe0]',
+    }
+  }
   if (source === 'vendor')
     return { text: 'Vendedor NPC', cls: 'border-[#d4af37]/40 bg-[#d4af37]/12 text-[#ebd074]' }
+  if (source === 'scroll')
+    return { text: 'Plano / Receta', cls: 'border-[#d4af37]/40 bg-[#d4af37]/12 text-[#ebd074]' }
   return { text: 'Receta Drop', cls: 'badge-spark' }
 }
+
+const recipeSearchSummary = computed(() => {
+  const q = normalizeSearchText(recipeSearchQuery.value)
+  if (q.length < 2) return { total: 0, items: [] }
+
+  const profById = new Map(CRAFTING_PROFESSIONS.map((p) => [p.id, p]))
+  const profPool =
+    recipeSearchScope.value === 'current' && isCrafting.value
+      ? CRAFTING_PROFESSIONS.filter((p) => p.id === activeProfession.value?.id)
+      : CRAFTING_PROFESSIONS
+  const allowedProfIds = new Set(profPool.map((p) => p.id))
+  const esMxMap = archiveData.value?.esMxBySpell || {}
+
+  const tokens = q.split(/\s+/).filter(Boolean)
+  const matches = []
+
+  const tryMatch = (prof, recipe, isArchive) => {
+    const nameMx = recipe.nameMx || (recipe.spellId ? esMxMap[recipe.spellId] : '') || ''
+    const matNames = (recipe.mats || [])
+      .map(([id]) => lookupReagentMeta(id)?.name || '')
+      .join(' ')
+    const haystack = normalizeSearchText(
+      `${recipe.name} ${nameMx} ${recipe.craftedItemName || ''} ${recipe.scrollName || ''} ${matNames} ${prof.name}`,
+    )
+    if (!tokens.every((tok) => haystack.includes(tok))) return
+
+    const nameNorm = normalizeSearchText(recipe.name)
+    const mxNorm = normalizeSearchText(nameMx)
+    const rank =
+      nameNorm.startsWith(q) || (mxNorm && mxNorm.startsWith(q))
+        ? 0
+        : nameNorm.includes(q) || (mxNorm && mxNorm.includes(q))
+          ? 1
+          : 2
+    const cost = isArchive
+      ? computeArchiveRecipeCost(recipe, livePrices.value)
+      : computeRecipeCraftCost(recipe, livePrices.value)
+    const npcInfo = resolveRecipeDisplayNpcs(recipe, prof)
+    matches.push({
+      rank,
+      prof,
+      recipe,
+      nameMx,
+      cost,
+      badge: sourceBadge(recipe, prof),
+      npcs: npcInfo.npcs,
+      isFixedNpc: npcInfo.isFixed,
+    })
+  }
+
+  for (const prof of profPool) {
+    for (const recipe of prof.recipes || []) {
+      tryMatch(prof, recipe, false)
+    }
+  }
+
+  if (archiveData.value?.recipes?.length) {
+    for (const recipe of archiveData.value.recipes) {
+      if (!allowedProfIds.has(recipe.profId)) continue
+      const prof = profById.get(recipe.profId)
+      if (!prof) continue
+      tryMatch(prof, recipe, true)
+    }
+  }
+
+  matches.sort((a, b) => a.rank - b.rank || a.recipe.orange - b.recipe.orange)
+  return {
+    total: matches.length,
+    items: matches.slice(0, 20),
+  }
+})
 
 function priceOriginBadge(itemId) {
   const src = priceSources.value[itemId]
@@ -757,6 +1087,21 @@ watch(
     }
   },
   { immediate: true },
+)
+
+watch(
+  () => auth.isMember,
+  (loggedIn) => {
+    if (loggedIn) {
+      loadMyAccountCharacters()
+    } else {
+      myAccountCharacters.value = []
+      if (route.query.from === undefined) {
+        fromSkill.value = 1
+        toSkill.value = 300
+      }
+    }
+  },
 )
 
 onMounted(() => {
@@ -907,6 +1252,243 @@ onMounted(() => {
       </div>
     </section>
 
+    <!-- Buscador rápido de recetas (quién la enseña/vende, ubicación y costo AH) -->
+    <section
+      aria-label="Buscador de recetas de WoW Forever"
+      class="grimorio-panel mt-5 rounded-2xl p-4 sm:p-5"
+    >
+      <div class="flex flex-col gap-3 sm:flex-row sm:items-center">
+        <div class="relative flex-1">
+          <Search
+            class="pointer-events-none absolute top-1/2 left-3.5 h-4 w-4 -translate-y-1/2 text-[#9da7c0]"
+            aria-hidden="true"
+          />
+          <input
+            v-model="recipeSearchQuery"
+            type="search"
+            aria-label="Buscar receta, ítem o material en las profesiones de WoW Forever"
+            :placeholder="`Buscar en ${totalCatalogRecipes} recetas de WoW Forever (ej: Hacha de hierro macizo, Almófar de mitril, Poción)…`"
+            class="grimorio-input py-2.5 pr-9 pl-10 text-sm"
+            @focus="ensureRecipeArchive"
+          />
+          <button
+            v-if="recipeSearchQuery"
+            type="button"
+            aria-label="Limpiar búsqueda de recetas"
+            class="absolute top-1/2 right-2.5 -translate-y-1/2 rounded-md p-1 text-[#9da7c0] transition hover:text-white"
+            @click="recipeSearchQuery = ''"
+          >
+            <X class="h-4 w-4" aria-hidden="true" />
+          </button>
+        </div>
+
+        <div
+          v-if="isCrafting"
+          class="inline-flex shrink-0 rounded-xl border border-white/10 bg-[#0b1020]/80 p-1 text-xs"
+          role="radiogroup"
+          aria-label="Alcance del buscador de recetas"
+        >
+          <button
+            type="button"
+            role="radio"
+            :aria-checked="recipeSearchScope === 'all'"
+            class="rounded-lg px-3 py-1.5 font-semibold transition"
+            :class="
+              recipeSearchScope === 'all'
+                ? 'bg-[#d4af37]/22 text-[#f7e29c]'
+                : 'text-[#9da7c0] hover:text-[#f3ede0]'
+            "
+            @click="recipeSearchScope = 'all'"
+          >
+            Todas ({{ totalCatalogRecipes }})
+          </button>
+          <button
+            type="button"
+            role="radio"
+            :aria-checked="recipeSearchScope === 'current'"
+            class="rounded-lg px-3 py-1.5 font-semibold transition"
+            :class="
+              recipeSearchScope === 'current'
+                ? 'bg-[#d4af37]/22 text-[#f7e29c]'
+                : 'text-[#9da7c0] hover:text-[#f3ede0]'
+            "
+            @click="recipeSearchScope = 'current'"
+          >
+            Solo {{ activeProfession.name }}
+          </button>
+        </div>
+      </div>
+
+      <!-- Resultados del buscador -->
+      <div v-if="recipeSearchQuery.trim().length >= 2" class="mt-4">
+        <div class="mb-2.5 flex items-center justify-between gap-2 text-xs text-[#9da7c0]">
+          <span>
+            <strong class="text-[#ebd074]">{{ recipeSearchSummary.total }}</strong>
+            {{ recipeSearchSummary.total === 1 ? 'receta encontrada' : 'recetas encontradas' }}
+            <template v-if="recipeSearchSummary.total > recipeSearchSummary.items.length">
+              (mostrando las primeras {{ recipeSearchSummary.items.length }})
+            </template>
+          </span>
+          <span class="text-[11px] text-[#7e89a6]">
+            Costos calculados con precios de Subasta EU-RP · Enlaces directos a Wowhead Forever
+          </span>
+        </div>
+
+        <p
+          v-if="recipeSearchSummary.items.length === 0"
+          class="rounded-xl border border-dashed border-white/12 bg-[#0b1020]/50 px-4 py-5 text-center text-sm text-[#9da7c0]"
+        >
+          No encontramos recetas que coincidan con «{{ recipeSearchQuery }}». Probá con otro nombre o material.
+        </p>
+
+        <ul v-else class="grid grid-cols-1 gap-3 lg:grid-cols-2">
+          <li
+            v-for="hit in recipeSearchSummary.items"
+            :key="`${hit.prof.id}-${hit.recipe.id}`"
+            class="rounded-xl border border-white/10 bg-[#0b1020]/80 p-3.5 transition hover:border-[#d4af37]/40"
+          >
+            <!-- Encabezado: ícono, nombre, profesión, rango de skill y costo -->
+            <div class="flex items-start justify-between gap-3">
+              <div class="flex min-w-0 items-start gap-2.5">
+                <img
+                  v-if="hit.recipe.craftedIcon"
+                  :src="wowItemIconUrl(hit.recipe.craftedIcon)"
+                  alt=""
+                  aria-hidden="true"
+                  width="32"
+                  height="32"
+                  loading="lazy"
+                  decoding="async"
+                  class="mt-0.5 h-8 w-8 shrink-0 rounded-lg border border-[#d4af37]/40 object-cover"
+                />
+                <div class="min-w-0">
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <a
+                      :href="wowheadRecipeUrl(hit.recipe)"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      class="inline-flex items-center gap-1 font-display text-sm font-bold text-[#f3ede0] transition hover:text-[#ebd074]"
+                    >
+                      {{ hit.recipe.name }}
+                      <ExternalLink class="h-3 w-3 shrink-0 opacity-70" aria-hidden="true" />
+                    </a>
+                    <span
+                      class="rounded-full border px-2 py-0.5 text-[10px] font-medium"
+                      :class="hit.badge.cls"
+                    >
+                      {{ hit.badge.text }}
+                    </span>
+                  </div>
+
+                  <p
+                    v-if="hit.nameMx && hit.nameMx.toLowerCase() !== hit.recipe.name.toLowerCase()"
+                    class="mt-0.5 text-[11px] text-[#9da7c0]"
+                  >
+                    <span class="font-semibold text-[#7e89a6]">Latino:</span> {{ hit.nameMx }}
+                  </p>
+
+                  <div class="mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] text-[#9da7c0]">
+                    <span class="font-semibold text-[#ebd074]">{{ hit.prof.name }}</span>
+                    <span class="font-mono tabular-nums">
+                      Nv. {{ hit.recipe.orange }}
+                      <span class="text-amber-300">· {{ hit.recipe.yellow }}</span>
+                      <span class="text-emerald-300">· {{ hit.recipe.green }}</span>
+                      <span class="text-[#7e89a6]">· {{ hit.recipe.gray }}</span>
+                    </span>
+                    <span v-if="hit.recipe.sourceNote" class="text-[#c9b478]">
+                      {{ hit.recipe.sourceNote }}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Precios -->
+              <div class="shrink-0 text-right">
+                <div class="text-[10px] uppercase tracking-wider text-[#7e89a6]">Costo mats</div>
+                <div class="font-semibold text-[#ebd074]">
+                  <WowMoney :copper="hit.cost.grossCopper" size="xs" />
+                </div>
+                <div
+                  v-if="hit.recipe.vendorSell > 0"
+                  class="mt-0.5 text-[10px] text-emerald-300/90"
+                  title="Valor de venta al vendedor NPC"
+                >
+                  NPC: <WowMoney :copper="hit.recipe.vendorSell" size="xs" />
+                </div>
+              </div>
+            </div>
+
+            <!-- Plano / Receta en Wowhead (para diseños de vendedor, drop o reputación) -->
+            <div v-if="hit.recipe.scrollItemId" class="mt-2.5 flex flex-wrap items-center gap-1.5 text-xs">
+              <span class="text-[10px] font-semibold uppercase tracking-[0.14em] text-[#7e89a6]">
+                Aprender con
+              </span>
+              <a
+                :href="wowheadItemUrl(hit.recipe.scrollItemId)"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="group inline-flex items-center gap-1 rounded-lg border border-[#d4af37]/35 bg-[#11192d]/90 px-2 py-0.5 text-[11px] font-medium text-[#ebd074] transition hover:border-[#ebd074] hover:bg-[#d4af37]/15"
+                title="Ver vendedor, drop y ubicación exacta de esta receta en Wowhead Forever"
+              >
+                <MapPin class="h-3 w-3 shrink-0 text-[#d4af37]" aria-hidden="true" />
+                <span>{{ hit.recipe.scrollName || 'Ver receta en Wowhead' }}</span>
+                <ExternalLink class="h-2.5 w-2.5 shrink-0 text-[#9da7c0] opacity-70 transition group-hover:text-[#ebd074]" aria-hidden="true" />
+              </a>
+              <span
+                v-if="hit.recipe.scrollBuyPrice > 0"
+                class="inline-flex items-center gap-1 rounded-md border border-white/10 bg-white/5 px-2 py-0.5 text-[11px] text-[#c3cbe0]"
+                title="Precio oficial del plano/receta en vendedor NPC"
+              >
+                Receta NPC: <WowMoney :copper="hit.recipe.scrollBuyPrice" size="xs" />
+              </span>
+            </div>
+
+            <!-- Quién la enseña / vende + ubicación (Wowhead Forever) -->
+            <div v-if="hit.npcs.length" class="mt-2.5 flex flex-wrap items-center gap-1.5 text-xs">
+              <span class="text-[10px] font-semibold uppercase tracking-[0.14em] text-[#7e89a6]">
+                {{
+                  hit.recipe.source === 'vendor'
+                    ? 'Vende receta'
+                    : hit.isFixedNpc
+                      ? 'Instructor fijo'
+                      : `Instructor de ${hit.prof.name}`
+                }}
+              </span>
+              <a
+                v-for="npc in hit.npcs"
+                :key="`${hit.recipe.id}-${npc.id}-${npc.name}`"
+                :href="wowheadNpcUrl(npc.id)"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="group inline-flex items-center gap-1 rounded-lg border border-[#d4af37]/30 bg-[#11192d]/90 px-2 py-0.5 text-[11px] font-medium text-[#ebd074] transition hover:border-[#ebd074] hover:bg-[#d4af37]/15"
+                :title="`Ver ubicación exacta de ${npc.name} en Wowhead Forever`"
+              >
+                <MapPin class="h-3 w-3 shrink-0 text-[#d4af37]" aria-hidden="true" />
+                <span>{{ npc.name }}</span>
+                <span class="font-normal text-[#9da7c0]">({{ npc.location }})</span>
+                <ExternalLink class="h-2.5 w-2.5 shrink-0 text-[#9da7c0] opacity-70 transition group-hover:text-[#ebd074]" aria-hidden="true" />
+              </a>
+            </div>
+
+            <!-- Materiales -->
+            <div class="mt-2.5 flex flex-wrap items-center gap-1.5">
+              <a
+                v-for="[matId, qty] in hit.recipe.mats"
+                :key="`${hit.recipe.id}-mat-${matId}`"
+                :href="wowheadItemUrl(matId)"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="inline-flex items-center gap-1 rounded-md border border-white/10 bg-white/5 px-2 py-0.5 text-[11px] text-[#d7deef] transition hover:border-[#d4af37]/45 hover:text-[#ebd074]"
+              >
+                <span class="font-mono font-bold text-[#ebd074]">{{ qty }}×</span>
+                <span>{{ lookupReagentMeta(matId)?.name || `Ítem #${matId}` }}</span>
+              </a>
+            </div>
+          </li>
+        </ul>
+      </div>
+    </section>
+
     <!-- =====================================================
          VISTA DE PROFESIÓN DE FABRICACIÓN (OPTIMIZADOR 1-300)
          ===================================================== -->
@@ -915,11 +1497,22 @@ onMounted(() => {
       <section class="grimorio-panel mt-6 rounded-2xl p-5 sm:p-6">
         <div class="flex flex-col gap-5 lg:flex-row lg:items-center lg:justify-between">
           <div>
-            <div class="flex items-center gap-2.5">
+            <div class="flex flex-wrap items-center gap-2.5">
               <component :is="PROF_ICONS[activeProfession.id]" class="h-5 w-5 text-[#ebd074]" />
               <h2 class="font-display text-2xl font-bold text-[#f3ede0]">
                 {{ activeProfession.name }}
               </h2>
+              <span
+                v-if="myActiveProfessionEntry"
+                class="inline-flex items-center gap-1.5 rounded-full border border-emerald-400/35 bg-emerald-500/12 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-200"
+                :title="`Nivel sincronizado desde tu perfil de ${myActiveProfessionEntry.characterName}`"
+              >
+                {{
+                  myActiveProfessionEntry.skill >= 300
+                    ? `¡300/300 con ${myActiveProfessionEntry.characterName}!`
+                    : `Tu perfil (${myActiveProfessionEntry.characterName}): ${myActiveProfessionEntry.skill}/${myActiveProfessionEntry.maxSkill}`
+                }}
+              </span>
             </div>
             <p class="mt-1 text-sm text-[#9da7c0]">{{ activeProfession.tagline }}</p>
           </div>
@@ -1026,6 +1619,53 @@ onMounted(() => {
                     {{ leader.skill }}
                   </span>
                 </RouterLink>
+
+                <!-- Admin: cambiar líder del gremio de profesión -->
+                <template v-if="auth.isAdmin">
+                  <button
+                    v-if="!editingLeader"
+                    type="button"
+                    class="inline-flex items-center gap-1 rounded-full border border-white/15 bg-white/5 px-2 py-0.5 text-[10px] font-semibold text-[#c3cbe0] transition hover:border-[#ebd074]/55 hover:text-[#ebd074]"
+                    title="Cambiar líder de este gremio (Admin)"
+                    @click="openLeaderEditor"
+                  >
+                    <Pencil class="h-2.5 w-2.5" aria-hidden="true" />
+                    Cambiar líder
+                  </button>
+                  <form
+                    v-else
+                    class="inline-flex flex-wrap items-center gap-1.5"
+                    @submit.prevent="saveProfessionGuildLeader"
+                  >
+                    <select
+                      v-model="selectedNewLeader"
+                      aria-label="Elegir nuevo líder del gremio"
+                      class="grimorio-input py-1 pr-6 pl-2 text-xs"
+                    >
+                      <option
+                        v-for="ch in allRosterCharacters"
+                        :key="ch.name_key"
+                        :value="ch.name"
+                      >
+                        {{ ch.name }}
+                      </option>
+                    </select>
+                    <button
+                      type="submit"
+                      :disabled="savingLeader || !selectedNewLeader"
+                      class="btn-gold rounded-full px-2.5 py-1 text-[11px] disabled:opacity-50"
+                    >
+                      {{ savingLeader ? 'Guardando…' : 'Guardar' }}
+                    </button>
+                    <button
+                      type="button"
+                      class="rounded-full border border-white/15 px-2 py-1 text-[11px] text-[#9da7c0] hover:text-white"
+                      @click="editingLeader = false"
+                    >
+                      Cancelar
+                    </button>
+                  </form>
+                </template>
               </div>
 
               <!-- Miembros del gremio -->
@@ -1397,9 +2037,9 @@ onMounted(() => {
                         </h4>
                         <span
                           class="rounded-full border px-2 py-0.5 text-[11px] font-medium"
-                          :class="sourceBadge(entry.step.recipe.source).cls"
+                          :class="sourceBadge(entry.step.recipe).cls"
                         >
-                          {{ sourceBadge(entry.step.recipe.source).text }}
+                          {{ sourceBadge(entry.step.recipe).text }}
                         </span>
                       </div>
 
@@ -1428,16 +2068,16 @@ onMounted(() => {
                       </span>
                     </div>
 
-                    <!-- NPCs vendedores / instructores de la receta (enlazados a Wowhead Forever) -->
+                    <!-- NPCs vendedores / instructores fijos de la receta (enlazados a Wowhead Forever) -->
                     <div
-                      v-if="entry.step.recipe.sourceNpcs?.length"
+                      v-if="resolveRecipeSourceNpcs(entry.step.recipe).length"
                       class="mt-2 flex flex-wrap items-center gap-1.5 text-xs"
                     >
                       <span class="text-[11px] font-semibold uppercase tracking-[0.14em] text-[#7e89a6]">
-                        {{ entry.step.recipe.source === 'vendor' ? 'Vende receta' : 'Enseña' }}
+                        {{ entry.step.recipe.source === 'vendor' ? 'Vende receta' : 'Instructor fijo' }}
                       </span>
                       <a
-                        v-for="npc in entry.step.recipe.sourceNpcs"
+                        v-for="npc in resolveRecipeSourceNpcs(entry.step.recipe)"
                         :key="npc.id + npc.name"
                         :href="wowheadNpcUrl(npc.id)"
                         target="_blank"

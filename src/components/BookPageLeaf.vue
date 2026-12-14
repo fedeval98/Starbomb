@@ -95,7 +95,11 @@ const isImageOnlyPlate = computed(
           <span
             class="book-pill rounded-full border px-2.5 py-0.5 text-[11px] font-semibold tracking-wider uppercase"
           >
-            {{ skinObj.name }}
+            {{
+              skinObj.requiresProfessionName
+                ? `✦ Maestría · ${skinObj.requiresProfessionName} 300`
+                : skinObj.name
+            }}
           </span>
           <span class="text-xs font-semibold book-meta">
             {{ character.race }} · {{ character.class_name }}
